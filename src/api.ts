@@ -1,5 +1,6 @@
 import type {
   BiomarkerSummary,
+  DoctorPrepResponse,
   DocumentDetailResponse,
   DocumentListItem,
   LabRow,
@@ -70,4 +71,8 @@ export function getTimeline(category = "", q = "", limit = 350): Promise<Timelin
   if (category) params.set("category", category);
   if (q) params.set("q", q);
   return fetchJson(`/api/timeline?${params.toString()}`);
+}
+
+export function getDoctorPrep(): Promise<DoctorPrepResponse> {
+  return fetchJson("/api/doctor-prep");
 }

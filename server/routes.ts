@@ -679,6 +679,177 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
       return true;
     }
 
+    if (pathname === "/api/doctor-prep") {
+      const CORE_LABS = [
+        "Total Cholesterol",
+        "LDL Cholesterol",
+        "HDL Cholesterol",
+        "Triglycerides",
+        "LDL-P",
+        "Hemoglobin A1c",
+        "Glucose",
+        "Myeloperoxidase (MPO)",
+        "PSA",
+        "TSH",
+        "Creatinine",
+        "eGFR",
+        "Vitamin D, 25-OH",
+        "Ferritin",
+        "Hemoglobin",
+        "Platelets",
+      ];
+
+      const data = withDb((db) => {
+        const latestMetric = (metric: string) =>
+          db
+            .prepare(
+              "SELECT metric, day, unit, val_avg FROM apple_health_daily WHERE metric = ? ORDER BY day DESC LIMIT 1"
+            )
+            .get(metric) as { metric: string; day: string; unit: string | null; val_avg: number | null } | undefined;
+
+        const bp90d = db
+          .prepare(
+            `SELECT
+               ROUND(AVG(CASE WHEN metric = 'BloodPressureSystolic' THEN val_avg END), 1) AS avg_sys,
+               ROUND(AVG(CASE WHEN metric = 'BloodPressureDiastolic' THEN val_avg END), 1) AS avg_dia,
+               MIN(CASE WHEN metric = 'BloodPressureSystolic' THEN val_min END) AS min_sys,
+               MAX(CASE WHEN metric = 'BloodPressureSystolic' THEN val_max END) AS max_sys,
+               MIN(CASE WHEN metric = 'BloodPressureDiastolic' THEN val_min END) AS min_dia,
+               MAX(CASE WHEN metric = 'BloodPressureDiastolic' THEN val_max END) AS max_dia,
+               COUNT(DISTINCT day) AS days,
+               MAX(day) AS last_day
+             FROM apple_health_daily
+             WHERE metric IN ('BloodPressureSystolic', 'BloodPressureDiastolic')
+               AND day >= date((SELECT COALESCE(MAX(day), '2026-01-01') FROM apple_health_daily WHERE metric = 'BloodPressureSystolic'), '-90 days')`
+          )
+          .get();
+
+        const sleep30d = db
+          .prepare(
+            `SELECT ROUND(AVG(val_avg), 2) AS avg_hours, COUNT(*) AS days, MAX(day) AS last_day
+             FROM apple_health_daily
+             WHERE metric = 'SleepHours'
+               AND day >= date((SELECT COALESCE(MAX(day), '2026-01-01') FROM apple_health_daily WHERE metric = 'SleepHours'), '-30 days')`
+          )
+          .get();
+
+        const weightLatest = latestMetric("BodyMass");
+        const weight1yAgo = db
+          .prepare(
+            `SELECT day, val_avg FROM apple_health_daily
+             WHERE metric = 'BodyMass'
+               AND day <= date((SELECT COALESCE(MAX(day), '2026-01-01') FROM apple_health_daily WHERE metric = 'BodyMass'), '-365 days')
+             ORDER BY day DESC LIMIT 1`
+          )
+          .get() as { day: string; val_avg: number | null } | undefined;
+
+        const labStmt = db.prepare(
+          `SELECT test_date, value_text, unit, ref_text, flag, source_system
+           FROM lab_results
+           WHERE canonical_name = ?
+           ORDER BY COALESCE(test_date, '0000') DESC, id DESC
+           LIMIT 5`
+        );
+        const keyLabMatrix = CORE_LABS.map((name) => {
+          const readings = labStmt.all(name) as Array<{
+            test_date: string | null;
+            value_text: string | null;
+            unit: string | null;
+            ref_text: string | null;
+            flag: string | null;
+            source_system: string;
+          }>;
+          return { canonical_name: name, readings };
+        }).filter((row) => row.readings.length > 0);
+
+        const cutoff3y = new Date(Date.now() - 3 * 365 * 86_400_000).toISOString().slice(0, 10);
+
+        const recentAbnormals = db
+          .prepare(
+            `SELECT test_date, canonical_name, value_text, unit, ref_text, flag, source_system
+             FROM lab_results
+             WHERE flag IS NOT NULL AND TRIM(flag) != '' AND COALESCE(test_date, '') >= ?
+             ORDER BY test_date DESC, canonical_name ASC
+             LIMIT 25`
+          )
+          .all(cutoff3y);
+
+        const recentClinicalEvents = db
+          .prepare(
+            `SELECT id, event_date, category, title, provider, findings, document_id
+             FROM events
+             WHERE category IN ('procedure', 'pathology', 'imaging', 'diagnosticreport', 'physical', 'diagnosis', 'allergyintolerance')
+               AND COALESCE(event_date, '') >= ?
+             ORDER BY event_date DESC, id DESC
+             LIMIT 25`
+          )
+          .all(cutoff3y);
+
+        const ecgTotals = db
+          .prepare(
+            `SELECT COUNT(*) AS total, MIN(event_date) AS min_date, MAX(event_date) AS max_date
+             FROM events WHERE category = 'ecg'`
+          )
+          .get();
+        const ecgByClass = db
+          .prepare(
+            `SELECT title, COUNT(*) AS count FROM events
+             WHERE category = 'ecg' GROUP BY title ORDER BY count DESC`
+          )
+          .all();
+
+        const medications = db
+          .prepare(
+            `SELECT name,
+                    MAX(dosage) AS dosage,
+                    MAX(status) AS status,
+                    MAX(start_date) AS latest_date
+             FROM medications
+             GROUP BY LOWER(name)
+             ORDER BY COALESCE(MAX(start_date), '0000') DESC, name ASC
+             LIMIT 40`
+          )
+          .all();
+
+        const immunizations = db
+          .prepare(
+            `SELECT vaccine_name, MAX(admin_date) AS admin_date
+             FROM immunizations
+             GROUP BY vaccine_name
+             ORDER BY COALESCE(MAX(admin_date), '0000') DESC`
+          )
+          .all();
+
+        return {
+          generatedAt: new Date().toISOString().slice(0, 10),
+          vitalsSnapshot: {
+            bloodPressure90d: bp90d,
+            restingHeartRate: latestMetric("RestingHeartRate") ?? null,
+            hrv: latestMetric("HeartRateVariabilitySDNN") ?? null,
+            bodyMass: weightLatest ?? null,
+            weight1yDelta:
+              weightLatest?.val_avg != null && weight1yAgo?.val_avg != null
+                ? Number((weightLatest.val_avg - weight1yAgo.val_avg).toFixed(1))
+                : null,
+            vo2Max: latestMetric("VO2Max") ?? null,
+            sleep30d,
+          },
+          keyLabMatrix,
+          recentAbnormals,
+          recentClinicalEvents,
+          ecgSummary: {
+            ...(ecgTotals as Record<string, unknown>),
+            byClass: ecgByClass,
+          },
+          medications,
+          immunizations,
+        };
+      });
+
+      sendJson(res, 200, data);
+      return true;
+    }
+
     sendJson(res, 404, { error: "API route not found" });
     return true;
   } catch (err) {

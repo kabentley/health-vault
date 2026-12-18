@@ -500,3 +500,64 @@ tr.clickable:hover {
   color: var(--text-soft);
   font-size: 13px;
 }
+
+.print-header,
+.print-only {
+  display: none;
+}
+
+@media print {
+  body {
+    background: #ffffff;
+    font-size: 11px;
+  }
+
+  .sidebar,
+  .topbar,
+  .no-print {
+    display: none !important;
+  }
+
+  .print-header {
+    display: block;
+    margin-bottom: 14px;
+    padding-bottom: 8px;
+    border-bottom: 2px solid #0f766e;
+  }
+
+  .print-only {
+    display: block;
+  }
+
+  .page-content {
+    padding: 0;
+    max-width: 100%;
+  }
+
+  .card {
+    box-shadow: none;
+    border: 1px solid #cbd5e1;
+    padding: 10px 12px;
+  }
+
+  .prep-section {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+
+  .two-col {
+    grid-template-columns: 1fr 1fr;
+    gap: 12px;
+  }
+
+  .vitals-strip {
+    grid-template-columns: repeat(6, 1fr);
+    gap: 8px;
+  }
+
+  th,
+  td {
+    padding: 4px 6px;
+    font-size: 10px;
+  }
+}

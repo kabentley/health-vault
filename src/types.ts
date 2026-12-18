@@ -1,4 +1,4 @@
-export type TabId = "overview" | "labs" | "vitals" | "documents" | "timeline";
+export type TabId = "overview" | "labs" | "vitals" | "documents" | "timeline" | "prep";
 
 export interface LatestVitalSample {
   metric: string;
@@ -208,5 +208,72 @@ export interface TimelineResponse {
     vaccine_name: string;
     admin_date: string | null;
     source_system: string;
+  }>;
+}
+
+export interface DoctorPrepResponse {
+  generatedAt: string;
+  vitalsSnapshot: {
+    bloodPressure90d: {
+      avg_sys: number | null;
+      avg_dia: number | null;
+      min_sys: number | null;
+      max_sys: number | null;
+      min_dia: number | null;
+      max_dia: number | null;
+      days: number;
+      last_day: string | null;
+    } | null;
+    restingHeartRate: { day: string; unit: string | null; val_avg: number | null } | null;
+    hrv: { day: string; unit: string | null; val_avg: number | null } | null;
+    bodyMass: { day: string; unit: string | null; val_avg: number | null } | null;
+    weight1yDelta: number | null;
+    vo2Max: { day: string; unit: string | null; val_avg: number | null } | null;
+    sleep30d: { avg_hours: number | null; days: number; last_day: string | null } | null;
+  };
+  keyLabMatrix: Array<{
+    canonical_name: string;
+    readings: Array<{
+      test_date: string | null;
+      value_text: string | null;
+      unit: string | null;
+      ref_text: string | null;
+      flag: string | null;
+      source_system: string;
+    }>;
+  }>;
+  recentAbnormals: Array<{
+    test_date: string | null;
+    canonical_name: string;
+    value_text: string | null;
+    unit: string | null;
+    ref_text: string | null;
+    flag: string | null;
+    source_system: string;
+  }>;
+  recentClinicalEvents: Array<{
+    id: number;
+    event_date: string | null;
+    category: string;
+    title: string;
+    provider: string | null;
+    findings: string | null;
+    document_id: number | null;
+  }>;
+  ecgSummary: {
+    total: number;
+    min_date: string | null;
+    max_date: string | null;
+    byClass: Array<{ title: string; count: number }>;
+  };
+  medications: Array<{
+    name: string;
+    dosage: string | null;
+    status: string | null;
+    latest_date: string | null;
+  }>;
+  immunizations: Array<{
+    vaccine_name: string;
+    admin_date: string | null;
   }>;
 }

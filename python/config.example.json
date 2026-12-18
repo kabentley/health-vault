@@ -1,0 +1,325 @@
+{
+  "vault_root": "~/Dropbox/Medical/HealthVault",
+  "db_path": "~/Dropbox/Medical/HealthVault/health.db",
+  "default_person": "Patient",
+  "dob_exclude_dates": [],
+  "dropbox_sources": {
+    "medical_root": "~/Dropbox/Medical",
+    "extra_files": [],
+    "running_dir": "~/Dropbox/Running",
+    "running_glob": "cardioActivities*.csv",
+    "scansnap_dir": "~/Dropbox/ScanSnap - home",
+    "scansnap_allowlist_regex": "Pharmacy|Dental|Medicare|Procedure\\s*Order|Medical\\s*Center|Hospital|Quest|LabCorp|Blood|Pathology|Endoscopy|Colonoscopy|Physical|1095-C|Health|Doctor|Clinic"
+  },
+  "exclude_path_patterns": [
+    "\\\\\\.organizer\\\\",
+    "\\\\HealthVault\\\\",
+    "\\\\data\\\\VIEWER\\\\"
+  ],
+  "admin_path_patterns": [
+    "\\\\Healthcare insurance\\\\",
+    "\\\\medicare\\\\",
+    "\\\\medical receipts\\\\",
+    "1095-C",
+    "Medicare Easy Pay",
+    "Medicare Prescription",
+    "payment information",
+    "Long term care",
+    "CMS-L564",
+    "Social Security Administration"
+  ],
+  "prep_path_patterns": [
+    "\\\\endoscopy prep\\\\",
+    "HIPAA",
+    "Patient Forms",
+    "Patient Reading Material",
+    "fiber content of foods"
+  ],
+  "biomarker_synonyms": {
+    "Total Cholesterol": [
+      "cholesterol, total",
+      "total cholesterol",
+      "cholesterol total",
+      "chol",
+      "cholesterol"
+    ],
+    "LDL Cholesterol": [
+      "ldl cholesterol",
+      "ldl-chol",
+      "ldl chol calc",
+      "ldl cholesterol calc",
+      "ldl-c",
+      "ldl direct",
+      "ldl-cholesterol",
+      "ldl (calculated)",
+      "low density lipoprotein (ldl)",
+      "ldl cholesterol (calc)"
+    ],
+    "HDL Cholesterol": [
+      "hdl cholesterol",
+      "hdl-chol",
+      "hdl-c",
+      "cholesterol, hdl",
+      "high density lipoprotein(hdl)",
+      "high density lipoprotein (hdl)"
+    ],
+    "Triglycerides": [
+      "triglycerides",
+      "triglyceride",
+      "trigs"
+    ],
+    "Non-HDL Cholesterol": [
+      "non hdl cholesterol",
+      "non-hdl cholesterol",
+      "non-hdl-c"
+    ],
+    "VLDL Cholesterol": [
+      "vldl cholesterol",
+      "vldl cholesterol cal"
+    ],
+    "Chol/HDL Ratio": [
+      "chol/hdl-c",
+      "chol/hdlc ratio",
+      "chol/hdl chol ratio",
+      "cholesterol/hdl ratio"
+    ],
+    "LDL-P": [
+      "ldl-p",
+      "ldl particle number"
+    ],
+    "HDL-P": [
+      "hdl-p",
+      "hdl-particle number"
+    ],
+    "Small LDL-P": [
+      "small ldl-p",
+      "small ldl-particle number"
+    ],
+    "Apolipoprotein B": [
+      "apolipoprotein b",
+      "apob",
+      "apo b"
+    ],
+    "Lp(a)": [
+      "lipoprotein (a)",
+      "lipoprotein(a)",
+      "lp(a)",
+      "lpa"
+    ],
+    "Glucose": [
+      "glucose",
+      "glucose, fasting",
+      "fasting glucose",
+      "glucose, serum"
+    ],
+    "Hemoglobin A1c": [
+      "hemoglobin a1c",
+      "hba1c",
+      "a1c",
+      "glycohemoglobin",
+      "hgba1c",
+      "hb a1c"
+    ],
+    "Insulin": [
+      "insulin",
+      "insulin, fasting",
+      "fasting insulin"
+    ],
+    "Myeloperoxidase (MPO)": [
+      "myeloperoxidase",
+      "mpo"
+    ],
+    "hs-CRP": [
+      "hs-crp",
+      "c-reactive protein, cardiac",
+      "high sensitivity crp",
+      "crp, high sensitivity",
+      "c-reactive protein"
+    ],
+    "Homocysteine": [
+      "homocysteine"
+    ],
+    "Creatinine": [
+      "creatinine",
+      "creatinine, serum"
+    ],
+    "eGFR": [
+      "egfr",
+      "gfr, estimated",
+      "estimated gfr",
+      "egfr non-afr. american",
+      "egfr african american",
+      "gfr (ckd-epi)/1.73 sqm"
+    ],
+    "BUN": [
+      "bun",
+      "urea nitrogen",
+      "blood urea nitrogen",
+      "bun (blood urea nitrogen)"
+    ],
+    "BUN/Creatinine Ratio": [
+      "bun/creatinine ratio",
+      "bun/creat ratio"
+    ],
+    "Sodium": [
+      "sodium",
+      "na"
+    ],
+    "Potassium": [
+      "potassium",
+      "k"
+    ],
+    "Chloride": [
+      "chloride",
+      "cl"
+    ],
+    "CO2": [
+      "carbon dioxide",
+      "co2",
+      "co2, total",
+      "bicarbonate",
+      "co2 (carbon dioxide, bicarbonate)"
+    ],
+    "Calcium": [
+      "calcium",
+      "calcium, serum"
+    ],
+    "ALT": [
+      "alt",
+      "alt (sgpt)",
+      "sgpt",
+      "alanine aminotransferase",
+      "alt (alanine amino transferase)",
+      "sgpt (alt)"
+    ],
+    "AST": [
+      "ast",
+      "ast (sgot)",
+      "sgot",
+      "aspartate aminotransferase",
+      "ast (aspartate amino transferase)",
+      "sgot (ast)"
+    ],
+    "Alkaline Phosphatase": [
+      "alkaline phosphatase",
+      "alk phos",
+      "alp",
+      "alp (alkaline phosphatase)",
+      "alk. phos."
+    ],
+    "Total Bilirubin": [
+      "bilirubin, total",
+      "total bilirubin",
+      "bili. tot.",
+      "t bili"
+    ],
+    "Albumin": [
+      "albumin",
+      "albumin, serum",
+      "albumin. level"
+    ],
+    "Total Protein": [
+      "protein, total",
+      "total protein",
+      "tot. protein",
+      "protein"
+    ],
+    "Albumin/Globulin Ratio": [
+      "albumin/globulin ratio",
+      "albumin/globulin"
+    ],
+    "Uric Acid": [
+      "uric acid"
+    ],
+    "WBC": [
+      "wbc",
+      "white blood cell count",
+      "leukocytes",
+      "white blood cells"
+    ],
+    "RBC": [
+      "rbc",
+      "red blood cell count",
+      "erythrocytes",
+      "red blood cells"
+    ],
+    "Hemoglobin": [
+      "hemoglobin",
+      "hgb"
+    ],
+    "Hematocrit": [
+      "hematocrit",
+      "hct"
+    ],
+    "MCV": [
+      "mcv"
+    ],
+    "MCH": [
+      "mch"
+    ],
+    "MCHC": [
+      "mchc"
+    ],
+    "RDW": [
+      "rdw",
+      "red cell distribution width",
+      "rdw-cv"
+    ],
+    "Platelets": [
+      "platelet count",
+      "platelets",
+      "plt",
+      "platelet"
+    ],
+    "MPV": [
+      "mpv",
+      "mean platelet volume"
+    ],
+    "TSH": [
+      "tsh",
+      "thyroid stimulating hormone",
+      "tsh w/reflex to ft4"
+    ],
+    "Free T4": [
+      "t4, free",
+      "free t4",
+      "thyroxine, free"
+    ],
+    "Free T3": [
+      "t3, free",
+      "free t3",
+      "triiodothyronine, free"
+    ],
+    "PSA": [
+      "psa",
+      "prostate specific ag",
+      "prostate-specific antigen",
+      "psa, total",
+      "prostatic specific ag, total",
+      "prostatic specific ag"
+    ],
+    "Testosterone": [
+      "testosterone, total",
+      "total testosterone",
+      "testosterone"
+    ],
+    "Vitamin D, 25-OH": [
+      "vitamin d, 25-hydroxy",
+      "25-hydroxyvitamin d",
+      "vitamin d 25-oh",
+      "vitamin d,25-oh,total"
+    ],
+    "Vitamin B12": [
+      "vitamin b12",
+      "b12"
+    ],
+    "Ferritin": [
+      "ferritin"
+    ],
+    "Iron": [
+      "iron",
+      "iron, total",
+      "serum iron"
+    ]
+  }
+}

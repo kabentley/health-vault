@@ -2,6 +2,7 @@ import React, { useEffect, useState } from "react";
 import {
   Activity,
   CalendarClock,
+  ClipboardList,
   FileText,
   FlaskConical,
   HeartPulse,
@@ -9,6 +10,7 @@ import {
   Search,
 } from "lucide-react";
 import { getOverview } from "./api";
+import { DoctorPrepPage } from "./components/DoctorPrepPage";
 import { DocumentsPage } from "./components/DocumentsPage";
 import { LabsPage } from "./components/LabsPage";
 import { OverviewPage } from "./components/OverviewPage";
@@ -22,6 +24,7 @@ const NAV_ITEMS: Array<{ id: TabId; label: string; Icon: React.ComponentType<{ s
   { id: "vitals", label: "Vitals & Activity", Icon: Activity },
   { id: "documents", label: "Documents", Icon: FileText },
   { id: "timeline", label: "Timeline & ECGs", Icon: CalendarClock },
+  { id: "prep", label: "Doctor Prep", Icon: ClipboardList },
 ];
 
 export default function App() {
@@ -144,6 +147,19 @@ export default function App() {
 
           {tab === "timeline" ? (
             <TimelinePage
+              onOpenDoc={(id) => {
+                setSelectedDocId(id);
+                setTab("documents");
+              }}
+            />
+          ) : null}
+
+          {tab === "prep" ? (
+            <DoctorPrepPage
+              onSelectLab={(name) => {
+                setSelectedBiomarker(name);
+                setTab("labs");
+              }}
               onOpenDoc={(id) => {
                 setSelectedDocId(id);
                 setTab("documents");
