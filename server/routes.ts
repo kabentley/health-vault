@@ -1,7 +1,24 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import { getDbPath, withDb } from "./db.js";
+
+interface SyncState {
+  running: boolean;
+  lastStartedAt: string | null;
+  lastFinishedAt: string | null;
+  lastExitCode: number | null;
+  lastOutput: string;
+}
+
+const syncState: SyncState = {
+  running: false,
+  lastStartedAt: null,
+  lastFinishedAt: null,
+  lastExitCode: null,
+  lastOutput: "",
+};
 
 const CUMULATIVE_METRICS = new Set([
   "StepCount",
@@ -66,6 +83,59 @@ function mimeForExt(ext: string): string {
 export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
   const pathname = url.pathname;
   if (!pathname.startsWith("/api/")) return false;
+
+  if (pathname === "/api/sync" && req.method === "POST") {
+    if (syncState.running) {
+      sendJson(res, 409, { error: "Sync is already running", status: syncState });
+      return true;
+    }
+    const vaultDir = path.dirname(getDbPath());
+    const syncScript = path.join(vaultDir, "sync_all.ps1");
+    if (!fs.existsSync(syncScript)) {
+      sendJson(res, 404, { error: `sync_all.ps1 not found at ${syncScript}` });
+      return true;
+    }
+
+    syncState.running = true;
+    syncState.lastStartedAt = new Date().toISOString();
+    syncState.lastExitCode = null;
+    syncState.lastOutput = "";
+
+    const chunks: string[] = [];
+    const child = spawn(
+      "powershell.exe",
+      ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", syncScript],
+      { cwd: vaultDir, windowsHide: true }
+    );
+    child.stdout.on("data", (d: Buffer) => {
+      chunks.push(d.toString("utf-8"));
+      syncState.lastOutput = chunks.join("").slice(-4000);
+    });
+    child.stderr.on("data", (d: Buffer) => {
+      chunks.push(d.toString("utf-8"));
+      syncState.lastOutput = chunks.join("").slice(-4000);
+    });
+    child.on("error", (err) => {
+      syncState.running = false;
+      syncState.lastFinishedAt = new Date().toISOString();
+      syncState.lastExitCode = -1;
+      syncState.lastOutput = String(err);
+    });
+    child.on("close", (code) => {
+      syncState.running = false;
+      syncState.lastFinishedAt = new Date().toISOString();
+      syncState.lastExitCode = code ?? 0;
+      syncState.lastOutput = chunks.join("").slice(-4000);
+    });
+
+    sendJson(res, 202, { ok: true, started: true, status: syncState });
+    return true;
+  }
+
+  if (pathname === "/api/sync/status" && req.method === "GET") {
+    sendJson(res, 200, syncState);
+    return true;
+  }
 
   if (req.method !== "GET" && req.method !== "HEAD") {
     sendJson(res, 405, { error: "Method not allowed (read-only server)" });

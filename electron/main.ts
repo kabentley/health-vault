@@ -122,6 +122,16 @@ function buildMenu(): void {
           },
         },
         {
+          label: "Sync New Data Now",
+          accelerator: "CmdOrCtrl+Shift+S",
+          click: () => {
+            if (!mainWindow || mainWindow.isDestroyed()) return;
+            void mainWindow.webContents.executeJavaScript(
+              `window.dispatchEvent(new CustomEvent("healthvault-sync"))`
+            );
+          },
+        },
+        {
           label: "Show Database in Explorer",
           click: () => {
             const db = getDbPath();

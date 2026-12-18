@@ -7,9 +7,10 @@ import {
   FlaskConical,
   HeartPulse,
   LayoutDashboard,
+  RefreshCw,
   Search,
 } from "lucide-react";
-import { getOverview } from "./api";
+import { getOverview, getSyncStatus, triggerSync } from "./api";
 import { DoctorPrepPage } from "./components/DoctorPrepPage";
 import { DocumentsPage } from "./components/DocumentsPage";
 import { LabsPage } from "./components/LabsPage";
@@ -37,12 +38,54 @@ export default function App() {
   const [selectedDocId, setSelectedDocId] = useState<number | null>(null);
   const [docQuery, setDocQuery] = useState("");
   const [quickSearch, setQuickSearch] = useState("");
+  const [syncing, setSyncing] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<string | null>(null);
+  const [refreshKey, setRefreshKey] = useState(0);
 
-  useEffect(() => {
+  const reloadOverview = () => {
     getOverview()
       .then(setOverview)
       .catch((err) => setError(err instanceof Error ? err.message : String(err)));
-  }, []);
+  };
+
+  useEffect(() => {
+    reloadOverview();
+  }, [refreshKey]);
+
+  const handleSync = async () => {
+    if (syncing) return;
+    setSyncing(true);
+    setSyncNotice("Syncing new data...");
+    try {
+      await triggerSync();
+      while (true) {
+        await new Promise((r) => setTimeout(r, 1200));
+        const st = await getSyncStatus();
+        if (!st.running) {
+          if (st.lastExitCode === 0) {
+            setSyncNotice("Synced!");
+            setRefreshKey((k) => k + 1);
+          } else {
+            setSyncNotice(`Sync failed (exit ${st.lastExitCode})`);
+          }
+          break;
+        }
+      }
+    } catch (err) {
+      setSyncNotice(err instanceof Error ? err.message : "Sync failed");
+    } finally {
+      setSyncing(false);
+      setTimeout(() => setSyncNotice(null), 5000);
+    }
+  };
+
+  useEffect(() => {
+    const onMenuSync = () => {
+      void handleSync();
+    };
+    window.addEventListener("healthvault-sync", onMenuSync);
+    return () => window.removeEventListener("healthvault-sync", onMenuSync);
+  });
 
   const handleGlobalSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -90,17 +133,29 @@ export default function App() {
       <div className="main-area">
         <header className="topbar">
           <h1 className="topbar-title">{pageTitle}</h1>
-          <form className="topbar-search" onSubmit={handleGlobalSearch}>
-            <Search size={15} color="#64748b" />
-            <input
-              placeholder="Search medical PDFs & press Enter..."
-              value={quickSearch}
-              onChange={(e) => setQuickSearch(e.target.value)}
-            />
-          </form>
+          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+            {syncNotice ? <span className="badge badge-teal">{syncNotice}</span> : null}
+            <button
+              className="btn"
+              onClick={handleSync}
+              disabled={syncing}
+              title="Run sync_all.ps1 to import new Dropbox, Apple Health, or Quest files (Ctrl+Shift+S)"
+            >
+              <RefreshCw size={14} className={syncing ? "spin" : ""} />
+              {syncing ? "Syncing..." : "Sync Data"}
+            </button>
+            <form className="topbar-search" onSubmit={handleGlobalSearch}>
+              <Search size={15} color="#64748b" />
+              <input
+                placeholder="Search medical PDFs & press Enter..."
+                value={quickSearch}
+                onChange={(e) => setQuickSearch(e.target.value)}
+              />
+            </form>
+          </div>
         </header>
 
-        <main className="page-content">
+        <main className="page-content" key={refreshKey}>
           {error ? <div className="error-banner">Failed to load HealthVault API: {error}</div> : null}
 
           {tab === "overview" && overview ? (

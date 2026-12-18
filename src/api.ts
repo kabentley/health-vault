@@ -76,3 +76,24 @@ export function getTimeline(category = "", q = "", limit = 350): Promise<Timelin
 export function getDoctorPrep(): Promise<DoctorPrepResponse> {
   return fetchJson("/api/doctor-prep");
 }
+
+export interface SyncStatusResponse {
+  running: boolean;
+  lastStartedAt: string | null;
+  lastFinishedAt: string | null;
+  lastExitCode: number | null;
+  lastOutput: string;
+}
+
+export async function triggerSync(): Promise<{ ok: boolean; started: boolean; status: SyncStatusResponse }> {
+  const res = await fetch("/api/sync", { method: "POST" });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`HTTP ${res.status}: ${text}`);
+  }
+  return (await res.json()) as { ok: boolean; started: boolean; status: SyncStatusResponse };
+}
+
+export function getSyncStatus(): Promise<SyncStatusResponse> {
+  return fetchJson("/api/sync/status");
+}
