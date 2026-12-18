@@ -35,7 +35,7 @@ function settingsPath(): string {
 }
 
 function resolveIconPath(): string | undefined {
-  const ico = path.resolve(__dirname, "..", "..", "assets", "icon.ico");
+  const ico = path.resolve(__dirname, "..", "..", "assets", "healthvault.ico");
   if (fs.existsSync(ico)) return ico;
   const png = path.resolve(__dirname, "..", "..", "assets", "icon.png");
   if (fs.existsSync(png)) return png;
