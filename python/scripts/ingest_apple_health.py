@@ -122,6 +122,17 @@ def _parse_epoch_sec(dt_str: str | None) -> float | None:
         return None
 
 
+def _sleep_wake_day(end_dt_str: str) -> str:
+    """Bucket sleep segments ending between 18:00 and 23:59 onto the following wake-up date."""
+    if len(end_dt_str) >= 19:
+        try:
+            d = dt.datetime.strptime(end_dt_str[:19], "%Y-%m-%d %H:%M:%S")
+            return (d + dt.timedelta(hours=6)).strftime("%Y-%m-%d")
+        except ValueError:
+            pass
+    return end_dt_str[:10]
+
+
 def _merge_interval_hours(intervals: list[tuple[float, float]]) -> float:
     if not intervals:
         return 0.0
@@ -250,7 +261,7 @@ def _stream_export_xml(conn, xml_stream: BinaryIO, person: str = "Patient") -> t
                     s_ep = _parse_epoch_sec(start_dt)
                     e_ep = _parse_epoch_sec(end_dt)
                     if s_ep is not None and e_ep is not None and e_ep > s_ep:
-                        wake_day = (end_dt or start_dt)[:10]
+                        wake_day = _sleep_wake_day(end_dt or start_dt)
                         sleep_intervals[wake_day].append((s_ep, e_ep))
                 continue
 
@@ -340,16 +351,15 @@ def _stream_export_xml(conn, xml_stream: BinaryIO, person: str = "Patient") -> t
     flush_raw()
     flush_workouts()
 
-    # Add merged SleepHours to daily rollups
-    for wake_day, ivs in sleep_intervals.items():
-        hrs = _merge_interval_hours(ivs)
-        if hrs > 0:
-            daily[("SleepHours", wake_day)] = ["hr", len(ivs), hrs, hrs, hrs]
-
     daily_rows = [
         (metric, day, acc[0], acc[1], round(acc[2], 3), round(acc[4] / acc[1], 3), round(acc[3], 3), round(acc[4], 3))
         for (metric, day), acc in daily.items()
     ]
+    # Add merged SleepHours directly so nightly total hours are NOT divided by sleep-stage count
+    for wake_day, ivs in sleep_intervals.items():
+        hrs = _merge_interval_hours(ivs)
+        if hrs > 0:
+            daily_rows.append(("SleepHours", wake_day, "hr", len(ivs), hrs, hrs, hrs, hrs))
     for i in range(0, len(daily_rows), 10000):
         conn.executemany(
             """
@@ -704,5 +714,66 @@ def ingest_apple_health(
     }
 
 
+def refresh_sleep_hours(config_path: str | Path | None = None) -> dict[str, int]:
+    """Recompute only SleepHours nightly rollups from export.zip files in inbox/apple-health."""
+    cfg = load_config(config_path)
+    inbox_dir = Path(cfg["vault_root"]) / "inbox" / "apple-health"
+    zips = sorted(inbox_dir.glob("*.zip")) if inbox_dir.exists() else []
+    if not zips:
+        return {"files_scanned": 0, "nights_written": 0}
+
+    sleep_intervals: dict[str, list[tuple[float, float]]] = defaultdict(list)
+    for zpath in zips:
+        with zipfile.ZipFile(zpath, "r") as zf:
+            xml_name = next(
+                (n for n in zf.namelist() if n.lower().endswith("/export.xml") or n.lower() == "export.xml"),
+                None,
+            )
+            if not xml_name:
+                continue
+            with zf.open(xml_name, "r") as xml_f:
+                for line in xml_f:
+                    if b"SleepAnalysis" not in line or b"<Record " not in line:
+                        continue
+                    val_raw = _battr(_RE_VAL, line) or ""
+                    if val_raw not in ASLEEP_VALUES:
+                        continue
+                    start_dt = _normalize_ah_dt(_battr(_RE_START, line))
+                    end_dt = _normalize_ah_dt(_battr(_RE_END, line))
+                    if not start_dt:
+                        continue
+                    s_ep = _parse_epoch_sec(start_dt)
+                    e_ep = _parse_epoch_sec(end_dt)
+                    if s_ep is not None and e_ep is not None and e_ep > s_ep:
+                        wake_day = _sleep_wake_day(end_dt or start_dt)
+                        sleep_intervals[wake_day].append((s_ep, e_ep))
+
+    rows = []
+    for wake_day, ivs in sorted(sleep_intervals.items()):
+        hrs = _merge_interval_hours(ivs)
+        if hrs > 0:
+            rows.append(("SleepHours", wake_day, "hr", len(ivs), hrs, hrs, hrs, hrs))
+
+    conn = connect_write(cfg["db_path"])
+    try:
+        conn.execute("DELETE FROM apple_health_daily WHERE metric = 'SleepHours'")
+        conn.executemany(
+            """
+            INSERT OR REPLACE INTO apple_health_daily (
+                metric, day, unit, sample_count, val_min, val_avg, val_max, val_sum
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {"files_scanned": len(zips), "nights_written": len(rows)}
+
+
 if __name__ == "__main__":
-    print("Apple Health ingestion summary:", ingest_apple_health())
+    if "--sleep-only" in sys.argv:
+        print("SleepHours refresh summary:", refresh_sleep_hours())
+    else:
+        print("Apple Health ingestion summary:", ingest_apple_health())
