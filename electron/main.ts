@@ -1,9 +1,30 @@
-import { app, BrowserWindow, dialog, Menu, shell } from "electron";
+import { app, BrowserWindow, dialog, Menu, screen, shell } from "electron";
 import fs from "node:fs";
 import type http from "node:http";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { getDbPath, setDbPath } from "../server/db.js";
 import { startServer } from "../server/index.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+interface WindowState {
+  x?: number;
+  y?: number;
+  width: number;
+  height: number;
+  isMaximized?: boolean;
+}
+
+interface AppSettings {
+  dbPath?: string;
+  windowState?: WindowState;
+}
+
+const DEFAULT_WIDTH = 1360;
+const DEFAULT_HEIGHT = 880;
+const MIN_WIDTH = 960;
+const MIN_HEIGHT = 640;
 
 let mainWindow: BrowserWindow | null = null;
 let apiServer: http.Server | null = null;
@@ -13,26 +34,64 @@ function settingsPath(): string {
   return path.join(app.getPath("userData"), "settings.json");
 }
 
-function loadSavedDbPath(): string | undefined {
-  try {
-    const raw = fs.readFileSync(settingsPath(), "utf-8");
-    const parsed = JSON.parse(raw) as { dbPath?: string };
-    if (parsed.dbPath && fs.existsSync(parsed.dbPath)) {
-      return parsed.dbPath;
-    }
-  } catch {
-    // Ignore missing or invalid settings file
-  }
+function resolveIconPath(): string | undefined {
+  const ico = path.resolve(__dirname, "..", "..", "assets", "icon.ico");
+  if (fs.existsSync(ico)) return ico;
+  const png = path.resolve(__dirname, "..", "..", "assets", "icon.png");
+  if (fs.existsSync(png)) return png;
   return undefined;
 }
 
-function saveDbPath(dbPath: string): void {
+function loadSettings(): AppSettings {
   try {
+    const raw = fs.readFileSync(settingsPath(), "utf-8");
+    const parsed = JSON.parse(raw) as AppSettings;
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveSettings(partial: Partial<AppSettings>): void {
+  try {
+    const current = loadSettings();
+    const merged: AppSettings = { ...current, ...partial };
     fs.mkdirSync(path.dirname(settingsPath()), { recursive: true });
-    fs.writeFileSync(settingsPath(), JSON.stringify({ dbPath }, null, 2), "utf-8");
+    fs.writeFileSync(settingsPath(), JSON.stringify(merged, null, 2), "utf-8");
   } catch (err) {
     console.error("Failed to persist settings.json:", err);
   }
+}
+
+function isBoundsVisibleOnAnyDisplay(x: number, y: number, width: number, height: number): boolean {
+  const displays = screen.getAllDisplays();
+  for (const disp of displays) {
+    const wa = disp.workArea;
+    const overlapW = Math.min(x + width, wa.x + wa.width) - Math.max(x, wa.x);
+    const overlapH = Math.min(y + height, wa.y + wa.height) - Math.max(y, wa.y);
+    if (overlapW >= 100 && overlapH >= 80) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function restoreWindowState(saved: WindowState | undefined): WindowState {
+  const width = Math.max(MIN_WIDTH, Number(saved?.width) || DEFAULT_WIDTH);
+  const height = Math.max(MIN_HEIGHT, Number(saved?.height) || DEFAULT_HEIGHT);
+  const isMaximized = Boolean(saved?.isMaximized);
+
+  if (
+    typeof saved?.x === "number" &&
+    typeof saved?.y === "number" &&
+    Number.isFinite(saved.x) &&
+    Number.isFinite(saved.y) &&
+    isBoundsVisibleOnAnyDisplay(saved.x, saved.y, width, height)
+  ) {
+    return { x: Math.round(saved.x), y: Math.round(saved.y), width: Math.round(width), height: Math.round(height), isMaximized };
+  }
+
+  return { width: Math.round(width), height: Math.round(height), isMaximized };
 }
 
 function buildMenu(): void {
@@ -57,7 +116,7 @@ function buildMenu(): void {
             if (!res.canceled && res.filePaths[0]) {
               const nextDb = res.filePaths[0];
               setDbPath(nextDb);
-              saveDbPath(nextDb);
+              saveSettings({ dbPath: nextDb });
               mainWindow.reload();
             }
           },
@@ -101,8 +160,17 @@ function buildMenu(): void {
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
 
-async function createMainWindow(isSmokeTest: boolean): Promise<void> {
-  const savedDb = loadSavedDbPath();
+function parseTestSaveBounds(argv: string[]): { x: number; y: number; width: number; height: number } | null {
+  const arg = argv.find((a) => a.startsWith("--test-save-bounds="));
+  if (!arg) return null;
+  const parts = arg.slice("--test-save-bounds=".length).split(",").map(Number);
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) return null;
+  return { x: parts[0], y: parts[1], width: parts[2], height: parts[3] };
+}
+
+async function createMainWindow(isSmokeTest: boolean, testSaveBounds: { x: number; y: number; width: number; height: number } | null): Promise<void> {
+  const settings = loadSettings();
+  const savedDb = settings.dbPath && fs.existsSync(settings.dbPath) ? settings.dbPath : undefined;
   const running = await startServer({
     host: "127.0.0.1",
     port: 0,
@@ -113,19 +181,67 @@ async function createMainWindow(isSmokeTest: boolean): Promise<void> {
 
   buildMenu();
 
+  const iconPath = resolveIconPath();
+  const initial = restoreWindowState(settings.windowState);
+
   mainWindow = new BrowserWindow({
-    width: 1360,
-    height: 880,
-    minWidth: 960,
-    minHeight: 640,
+    x: initial.x,
+    y: initial.y,
+    width: initial.width,
+    height: initial.height,
+    minWidth: MIN_WIDTH,
+    minHeight: MIN_HEIGHT,
     show: !isSmokeTest,
     title: "HealthVault",
     backgroundColor: "#f4f7f9",
+    icon: iconPath,
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
     },
+  });
+
+  if (initial.isMaximized && !isSmokeTest) {
+    mainWindow.maximize();
+  }
+
+  let lastNormalBounds = mainWindow.getNormalBounds();
+  let saveTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const persistCurrentWindowState = () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (isSmokeTest && !testSaveBounds) return;
+    if (!mainWindow.isMaximized() && !mainWindow.isMinimized()) {
+      lastNormalBounds = mainWindow.getNormalBounds();
+    }
+    saveSettings({
+      windowState: {
+        x: lastNormalBounds.x,
+        y: lastNormalBounds.y,
+        width: lastNormalBounds.width,
+        height: lastNormalBounds.height,
+        isMaximized: mainWindow.isMaximized(),
+      },
+    });
+  };
+
+  const scheduleSave = () => {
+    if (isSmokeTest) return;
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isMaximized() && !mainWindow.isMinimized()) {
+      lastNormalBounds = mainWindow.getNormalBounds();
+    }
+    if (saveTimer) clearTimeout(saveTimer);
+    saveTimer = setTimeout(persistCurrentWindowState, 250);
+  };
+
+  mainWindow.on("resize", scheduleSave);
+  mainWindow.on("move", scheduleSave);
+  mainWindow.on("maximize", scheduleSave);
+  mainWindow.on("unmaximize", scheduleSave);
+  mainWindow.on("close", () => {
+    if (saveTimer) clearTimeout(saveTimer);
+    persistCurrentWindowState();
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {
@@ -136,6 +252,7 @@ async function createMainWindow(isSmokeTest: boolean): Promise<void> {
           width: 1024,
           height: 800,
           title: "HealthVault — Document Viewer",
+          icon: iconPath,
           webPreferences: {
             contextIsolation: true,
             nodeIntegration: false,
@@ -155,6 +272,11 @@ async function createMainWindow(isSmokeTest: boolean): Promise<void> {
   await mainWindow.loadURL(serverUrl);
 
   if (isSmokeTest) {
+    if (testSaveBounds) {
+      mainWindow.setBounds(testSaveBounds);
+      lastNormalBounds = mainWindow.getNormalBounds();
+      persistCurrentWindowState();
+    }
     const deadline = Date.now() + 8000;
     let kpis: string[] = [];
     while (Date.now() < deadline) {
@@ -169,14 +291,26 @@ async function createMainWindow(isSmokeTest: boolean): Promise<void> {
       app.exit(1);
       return;
     }
-    console.log("ELECTRON_SMOKE_OK", JSON.stringify({ url: serverUrl, title: mainWindow.getTitle(), kpis }));
+    console.log(
+      "ELECTRON_SMOKE_OK",
+      JSON.stringify({
+        url: serverUrl,
+        title: mainWindow.getTitle(),
+        icon: iconPath ?? null,
+        bounds: mainWindow.getBounds(),
+        kpis,
+      })
+    );
     app.quit();
   }
 }
 
+app.setAppUserModelId("com.healthvault.desktop");
+
 app.whenReady().then(() => {
   const isSmokeTest = process.argv.includes("--smoke-test");
-  createMainWindow(isSmokeTest).catch((err) => {
+  const testSaveBounds = parseTestSaveBounds(process.argv);
+  createMainWindow(isSmokeTest, testSaveBounds).catch((err) => {
     console.error("Failed to launch HealthVault Electron:", err);
     app.exit(1);
   });

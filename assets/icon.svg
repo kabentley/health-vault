@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#14b8a6" />
+      <stop offset="52%" stop-color="#0f766e" />
+      <stop offset="100%" stop-color="#115e59" />
+    </linearGradient>
+    <linearGradient id="heartGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" />
+      <stop offset="100%" stop-color="#e6fffa" />
+    </linearGradient>
+  </defs>
+
+  <!-- Rounded square app tile -->
+  <rect x="16" y="16" width="480" height="480" rx="112" ry="112" fill="url(#bgGrad)" />
+  <rect x="26" y="26" width="460" height="460" rx="102" ry="102" fill="none" stroke="rgba(255,255,255,0.22)" stroke-width="6" />
+
+  <!-- Shield / vault outer hint -->
+  <path d="M256 82 L386 130 C398 134 406 146 406 159 L406 266 C406 346 346 406 256 436 C166 406 106 346 106 266 L106 159 C106 146 114 134 126 130 Z"
+        fill="rgba(255,255,255,0.14)" stroke="rgba(255,255,255,0.34)" stroke-width="6" />
+
+  <!-- Clean white heart -->
+  <path d="M256 368
+           C256 368 152 302 152 222
+           C152 178 186 148 224 148
+           C244 148 256 164 256 176
+           C256 164 268 148 288 148
+           C326 148 360 178 360 222
+           C360 302 256 368 256 368 Z"
+        fill="url(#heartGrad)" />
+
+  <!-- Crisp teal ECG pulse line cutting through the heart -->
+  <polyline points="118,246 184,246 212,246 230,198 256,294 282,216 300,246 394,246"
+            fill="none" stroke="#0f766e" stroke-width="20" stroke-linecap="round" stroke-linejoin="round" />
+</svg>
