@@ -1,0 +1,9 @@
+# Normalize all text files to LF in both index and working tree
+* text=auto eol=lf
+
+# Keep CRLF for Windows PowerShell scripts
+*.ps1 text eol=crlf
+
+# Explicit binary files
+*.ico binary
+*.png binary
