@@ -441,11 +441,11 @@ def gather_candidate_files(cfg: dict[str, Any]) -> list[tuple[Path, str]]:
     candidates: list[tuple[Path, str]] = []
     seen_paths: set[str] = set()
 
-    def add_if_valid(p: Path, origin: str) -> None:
+    def add_if_valid(p: Path, origin: str, ignore_excludes: bool = False) -> None:
         s = str(p)
         if s.lower() in seen_paths:
             return
-        if _matches_any(s, exclude_res):
+        if not ignore_excludes and _matches_any(s, exclude_res):
             return
         seen_paths.add(s.lower())
         candidates.append((p, origin))
@@ -486,7 +486,7 @@ def gather_candidate_files(cfg: dict[str, Any]) -> list[tuple[Path, str]]:
     if manual_dir.exists():
         for p in sorted(manual_dir.rglob("*")):
             if p.is_file() and p.suffix.lower() in SUPPORTED_DOC_EXTS:
-                add_if_valid(p, "inbox_manual")
+                add_if_valid(p, "inbox_manual", ignore_excludes=True)
 
     return candidates
 

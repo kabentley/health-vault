@@ -3,6 +3,7 @@ import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
 import { getDbPath, withDb } from "./db.js";
+import { importPdfBuffer, MAX_PDF_BYTES, type ImportTarget } from "./importPdf.js";
 
 interface SyncState {
   running: boolean;
@@ -134,6 +135,62 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
 
   if (pathname === "/api/sync/status" && req.method === "GET") {
     sendJson(res, 200, syncState);
+    return true;
+  }
+
+  if (pathname === "/api/import/pdf" && req.method === "POST") {
+    if (syncState.running) {
+      sendJson(res, 409, {
+        ok: false,
+        error: "Sync is currently running. Please wait for it to finish before importing.",
+      });
+      return true;
+    }
+
+    const filename = url.searchParams.get("filename") || "document.pdf";
+    const target: ImportTarget = url.searchParams.get("target") === "quest" ? "quest" : "manual";
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let tooLarge = false;
+
+    req.on("data", (chunk: Buffer) => {
+      if (tooLarge) return;
+      totalBytes += chunk.length;
+      if (totalBytes > MAX_PDF_BYTES) {
+        tooLarge = true;
+        chunks.length = 0;
+        if (!res.writableEnded) {
+          sendJson(res, 413, { ok: false, error: "PDF exceeds 100 MB limit." });
+        }
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on("error", () => {
+      if (!res.writableEnded) {
+        sendJson(res, 500, { ok: false, error: "Upload stream failed" });
+      }
+    });
+
+    req.on("end", () => {
+      if (tooLarge || res.writableEnded) return;
+      try {
+        const result = importPdfBuffer(filename, Buffer.concat(chunks), target);
+        sendJson(res, result.status === "error" ? 400 : 200, {
+          ok: result.status !== "error",
+          ...result,
+        });
+      } catch (err) {
+        sendJson(res, 500, {
+          ok: false,
+          status: "error",
+          filename,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    });
+
     return true;
   }
 

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { ExternalLink, FileText } from "lucide-react";
+import { ExternalLink, FileText, Upload } from "lucide-react";
 import { getDocumentDetail, getDocuments } from "../api";
 import type { DocumentDetailResponse, DocumentListItem } from "../types";
 
@@ -9,12 +9,16 @@ interface Props {
   initialQuery: string;
   selectedDocId: number | null;
   onSelectDocId: (id: number | null) => void;
+  onImportClick?: () => void;
+  importing?: boolean;
 }
 
 export const DocumentsPage: React.FC<Props> = ({
   initialQuery,
   selectedDocId,
   onSelectDocId,
+  onImportClick,
+  importing = false,
 }) => {
   const [query, setQuery] = useState(initialQuery);
   const [category, setCategory] = useState("all");
@@ -57,7 +61,7 @@ export const DocumentsPage: React.FC<Props> = ({
           <input
             className="input"
             style={{ flex: "1 1 280px" }}
-            placeholder="Full-text search across all 89 documents (e.g., pylori, colonoscopy, Humana, MRI, Prilosec)..."
+            placeholder="Full-text search across all documents (e.g., pylori, colonoscopy, Humana, MRI, Prilosec)..."
             value={query}
             onChange={(e) => setQuery(e.target.value)}
           />
@@ -73,6 +77,17 @@ export const DocumentsPage: React.FC<Props> = ({
               </option>
             ))}
           </select>
+          {onImportClick ? (
+            <button
+              className="btn"
+              onClick={onImportClick}
+              disabled={importing}
+              title="Select PDF files to import into HealthVault inbox/manual"
+            >
+              <Upload size={14} />
+              {importing ? "Working..." : "Import PDFs"}
+            </button>
+          ) : null}
         </div>
 
         <div className="chip-row" style={{ marginTop: 10, marginBottom: 0 }}>

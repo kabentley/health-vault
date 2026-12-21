@@ -4,6 +4,7 @@ import type http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { getDbPath, setDbPath } from "../server/db.js";
+import { importPdfPaths } from "../server/importPdf.js";
 import { startServer } from "../server/index.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -119,6 +120,23 @@ function buildMenu(): void {
               saveSettings({ dbPath: nextDb });
               mainWindow.reload();
             }
+          },
+        },
+        {
+          label: "Import PDFs...",
+          accelerator: "CmdOrCtrl+I",
+          click: async () => {
+            if (!mainWindow || mainWindow.isDestroyed()) return;
+            const res = await dialog.showOpenDialog(mainWindow, {
+              title: "Import Medical PDFs into HealthVault",
+              filters: [{ name: "PDF Documents", extensions: ["pdf"] }],
+              properties: ["openFile", "multiSelections"],
+            });
+            if (res.canceled || res.filePaths.length === 0) return;
+            const summary = importPdfPaths(res.filePaths, "manual");
+            void mainWindow.webContents.executeJavaScript(
+              `window.dispatchEvent(new CustomEvent("healthvault-import-result", { detail: ${JSON.stringify(summary)} }))`
+            );
           },
         },
         {
@@ -252,6 +270,12 @@ async function createMainWindow(isSmokeTest: boolean, testSaveBounds: { x: numbe
   mainWindow.on("close", () => {
     if (saveTimer) clearTimeout(saveTimer);
     persistCurrentWindowState();
+  });
+
+  mainWindow.webContents.on("will-navigate", (event, url) => {
+    if (!url.startsWith(serverUrl)) {
+      event.preventDefault();
+    }
   });
 
   mainWindow.webContents.setWindowOpenHandler(({ url }) => {

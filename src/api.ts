@@ -97,3 +97,59 @@ export async function triggerSync(): Promise<{ ok: boolean; started: boolean; st
 export function getSyncStatus(): Promise<SyncStatusResponse> {
   return fetchJson("/api/sync/status");
 }
+
+export interface ImportFileResult {
+  ok?: boolean;
+  filename: string;
+  status: "imported" | "duplicate" | "error";
+  savedPath?: string;
+  sha256?: string;
+  existingDocId?: number;
+  existingFilename?: string;
+  error?: string;
+}
+
+export interface ImportBatchResult {
+  imported: ImportFileResult[];
+  duplicates: ImportFileResult[];
+  errors: ImportFileResult[];
+}
+
+export async function importPdfFile(
+  file: File,
+  target: "manual" | "quest" = "manual"
+): Promise<ImportFileResult> {
+  const res = await fetch(
+    `/api/import/pdf?filename=${encodeURIComponent(file.name)}&target=${target}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/pdf" },
+      body: file,
+    }
+  );
+  const text = await res.text();
+  let data: Partial<ImportFileResult> | null = null;
+  try {
+    data = JSON.parse(text) as Partial<ImportFileResult>;
+  } catch {
+    data = null;
+  }
+  if (!res.ok) {
+    return {
+      ok: false,
+      filename: data?.filename || file.name,
+      status: "error",
+      error: data?.error || `HTTP ${res.status}: ${text || "Import failed"}`,
+    };
+  }
+  return {
+    ok: data?.status !== "error",
+    filename: data?.filename || file.name,
+    status: data?.status || "imported",
+    savedPath: data?.savedPath,
+    sha256: data?.sha256,
+    existingDocId: data?.existingDocId,
+    existingFilename: data?.existingFilename,
+    error: data?.error,
+  };
+}

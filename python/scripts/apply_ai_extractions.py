@@ -121,11 +121,11 @@ def apply_ai_extractions(config_path: str | Path | None = None) -> dict[str, int
     vault_root = Path(cfg["vault_root"])
     extractions_dir = vault_root / "extractions"
     if not extractions_dir.exists():
-        return {"files_scanned": 0, "docs_updated": 0, "labs_added": 0, "bp_added": 0, "events_added": 0, "meds_added": 0}
+        return {"files_scanned": 0, "docs_updated": 0, "labs_added": 0, "bp_added": 0, "events_added": 0, "meds_added": 0, "imms_added": 0}
 
     json_files = sorted(extractions_dir.glob("*.json"))
     if not json_files:
-        return {"files_scanned": 0, "docs_updated": 0, "labs_added": 0, "bp_added": 0, "events_added": 0, "meds_added": 0}
+        return {"files_scanned": 0, "docs_updated": 0, "labs_added": 0, "bp_added": 0, "events_added": 0, "meds_added": 0, "imms_added": 0}
 
     synonym_map: dict[str, list[str]] = cfg.get("biomarker_synonyms", {})
     default_person: str = cfg.get("default_person", "Patient")
@@ -138,6 +138,7 @@ def apply_ai_extractions(config_path: str | Path | None = None) -> dict[str, int
     bp_added = 0
     events_added = 0
     meds_added = 0
+    imms_added = 0
 
     try:
         for jf in json_files:
@@ -220,6 +221,7 @@ def apply_ai_extractions(config_path: str | Path | None = None) -> dict[str, int
                 )
                 new_date = ai_date if improve_date else existing_date
                 new_date_src = "ai_structured" if improve_date else existing_src
+                new_type = ai_type if (ai_type and ai_type != "other") else doc_row["doc_type"]
                 new_provider = ai_provider or doc_row["provider"]
                 new_facility = ai_facility or doc_row["facility"]
                 new_summary = ai_summary or doc_row["summary"]
@@ -230,12 +232,13 @@ def apply_ai_extractions(config_path: str | Path | None = None) -> dict[str, int
                     SET summary = ?,
                         doc_date = ?,
                         date_source = ?,
+                        doc_type = ?,
                         provider = ?,
                         facility = ?,
                         extraction_status = 'ai_structured'
                     WHERE id = ?
                     """,
-                    (new_summary, new_date or None, new_date_src or None, new_provider, new_facility, doc_id),
+                    (new_summary, new_date or None, new_date_src or None, new_type, new_provider, new_facility, doc_id),
                 )
                 docs_updated += 1
                 effective_doc_date = new_date
@@ -360,6 +363,23 @@ def apply_ai_extractions(config_path: str | Path | None = None) -> dict[str, int
                 )
                 meds_added += cur.rowcount
 
+            # Immunizations
+            for imm in data.get("immunizations") or []:
+                vname = (imm.get("vaccine_name") or "").strip()
+                if not vname:
+                    continue
+                admin_d = _valid_date(imm.get("admin_date"), dob_excludes) or effective_doc_date
+                dkey = make_dedup_key("ai_imm", vname.lower(), admin_d or "")
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO immunizations (
+                        person, vaccine_name, admin_date, source_system, document_id, dedup_key
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (default_person, vname, admin_d, f"ai_{mode or 'extract'}", doc_id, dkey),
+                )
+                imms_added += cur.rowcount
+
         if bp_added > 0:
             _rebuild_daily_rollups(conn)
 
@@ -373,8 +393,8 @@ def apply_ai_extractions(config_path: str | Path | None = None) -> dict[str, int
                 "ai_extractions",
                 files_scanned,
                 docs_updated,
-                labs_added + bp_added + events_added + meds_added,
-                f"labs={labs_added}, bp_rows={bp_added}, events={events_added}, meds={meds_added}",
+                labs_added + bp_added + events_added + meds_added + imms_added,
+                f"labs={labs_added}, bp_rows={bp_added}, events={events_added}, meds={meds_added}, imms={imms_added}",
             ),
         )
         conn.commit()
@@ -388,6 +408,7 @@ def apply_ai_extractions(config_path: str | Path | None = None) -> dict[str, int
         "bp_added": bp_added,
         "events_added": events_added,
         "meds_added": meds_added,
+        "imms_added": imms_added,
     }
 
 
