@@ -3,6 +3,7 @@ import http from "node:http";
 import type { AddressInfo } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { configureAiSettingsStore, type SecretProtector } from "./aiSettings.js";
 import { getDbPath, setDbPath } from "./db.js";
 import { handleApiRequest } from "./routes.js";
 
@@ -12,11 +13,15 @@ const DEFAULT_DIST_DIR = path.resolve(__dirname, "..", "..", "dist");
 const STATIC_MIME: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
   ".js": "application/javascript; charset=utf-8",
+  ".mjs": "application/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".svg": "image/svg+xml",
   ".png": "image/png",
   ".json": "application/json; charset=utf-8",
   ".ico": "image/x-icon",
+  ".wasm": "application/wasm",
+  ".woff2": "font/woff2",
+  ".ttf": "font/ttf",
 };
 
 function serveStatic(distDir: string, res: http.ServerResponse, pathname: string): void {
@@ -48,6 +53,8 @@ export interface StartServerOptions {
   port?: number;
   dbPath?: string;
   distDir?: string;
+  dataDir?: string;
+  secretProtector?: SecretProtector;
 }
 
 export interface RunningServer {
@@ -62,6 +69,12 @@ export function startServer(options: StartServerOptions = {}): Promise<RunningSe
   const distDir = options.distDir || DEFAULT_DIST_DIR;
   if (options.dbPath) {
     setDbPath(options.dbPath);
+  }
+  if (options.dataDir || options.secretProtector) {
+    configureAiSettingsStore({
+      dataDir: options.dataDir,
+      secretProtector: options.secretProtector,
+    });
   }
 
   return new Promise((resolve, reject) => {

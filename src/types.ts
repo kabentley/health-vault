@@ -1,4 +1,105 @@
-export type TabId = "overview" | "labs" | "vitals" | "documents" | "timeline" | "prep";
+export type TabId = "overview" | "labs" | "vitals" | "documents" | "timeline" | "prep" | "ai" | "settings";
+
+export type AiProvider = "ollama" | "gemini" | "openai" | "anthropic";
+
+export interface AiSettingsPublic {
+  provider: AiProvider;
+  hasGeminiKey: boolean;
+  geminiKeyPreview: string;
+  geminiModel: string;
+  hasOpenaiKey: boolean;
+  openaiKeyPreview: string;
+  openaiModel: string;
+  hasAnthropicKey: boolean;
+  anthropicKeyPreview: string;
+  anthropicModel: string;
+  ollamaBaseUrl: string;
+  ollamaModel: string;
+  piiMaskingEnabled: boolean;
+  piiStrictMode: boolean;
+  keysEncryptedWithOs: boolean;
+}
+
+export interface AiSettingsPatch {
+  provider?: AiProvider;
+  geminiApiKey?: string;
+  geminiModel?: string;
+  openaiApiKey?: string;
+  openaiModel?: string;
+  anthropicApiKey?: string;
+  anthropicModel?: string;
+  ollamaBaseUrl?: string;
+  ollamaModel?: string;
+  piiMaskingEnabled?: boolean;
+  piiStrictMode?: boolean;
+}
+
+export interface OllamaModelInfo {
+  name: string;
+  sizeBytes: number;
+  parameterSize: string | null;
+}
+
+export interface ChatSession {
+  id: number;
+  title: string;
+  messageCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ChatMessage {
+  id: number;
+  sessionId: number;
+  role: "user" | "assistant";
+  content: string;
+  model: string | null;
+  piiRedactionCount: number;
+  createdAt: string;
+}
+
+export interface AiAskScope {
+  years?: number[];
+  category?: string;
+}
+
+export interface AiAskRequest {
+  sessionId?: number | null;
+  question: string;
+  scope?: AiAskScope;
+  piiMaskingEnabled?: boolean;
+  piiStrictMode?: boolean;
+}
+
+export interface MaskPreviewResult {
+  contextDocCount: number;
+  contextLabCount: number;
+  contextEventCount: number;
+  redactionCount: number;
+  tokenTypes: Record<string, number>;
+  promptPreview: string;
+}
+
+export interface AiAskResponse {
+  sessionId: number;
+  userMessage: ChatMessage;
+  assistantMessage: ChatMessage;
+  contextDocCount: number;
+  redactionCount: number;
+}
+
+export interface DocumentAiExtractResult {
+  ok: boolean;
+  documentId: number;
+  model: string;
+  piiRedactionCount: number;
+  summary: string | null;
+  labsAdded: number;
+  eventsAdded: number;
+  medsAdded: number;
+  immsAdded: number;
+  savedExtractionPath: string | null;
+}
 
 export interface LatestVitalSample {
   metric: string;
@@ -12,8 +113,11 @@ export interface LatestVitalSample {
 
 export interface OverviewResponse {
   dbPath: string;
+  dbSizeBytes?: number;
+  journalMode?: string | null;
   counts: {
     documents: number;
+    needs_ocr?: number;
     lab_results: number;
     distinct_biomarkers: number;
     abnormal_labs: number;
@@ -143,12 +247,63 @@ export interface DocumentListItem {
   doc_type: string;
   provider: string | null;
   facility: string | null;
+  title?: string | null;
   filename: string;
   file_ext: string;
   page_count: number;
+  ocr_char_count?: number;
+  needs_vision_ocr?: number;
   extraction_status: string;
   summary: string | null;
   match_snippet: string | null;
+}
+
+export interface DocumentMetadataPatch {
+  title?: string | null;
+  doc_date?: string | null;
+  category?: string;
+  doc_type?: string;
+  provider?: string | null;
+  facility?: string | null;
+  summary?: string | null;
+}
+
+export interface IngestRunRow {
+  id: number;
+  run_at: string;
+  source: string;
+  files_scanned: number;
+  files_added: number;
+  rows_added: number;
+  notes: string | null;
+}
+
+export interface BackupEntry {
+  filename: string;
+  path: string;
+  sizeBytes: number;
+  createdAt: string;
+}
+
+export interface VaultStatusResponse {
+  dbPath: string;
+  dbSizeBytes: number;
+  journalMode: string | null;
+  counts: {
+    documents: number;
+    needs_ocr: number;
+    lab_results: number;
+    events: number;
+  };
+  syncScriptExists: boolean;
+  syncState: {
+    running: boolean;
+    lastStartedAt: string | null;
+    lastFinishedAt: string | null;
+    lastExitCode: number | null;
+    lastOutput: string;
+  };
+  recentIngestRuns: IngestRunRow[];
 }
 
 export interface DocumentDetailResponse {

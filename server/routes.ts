@@ -2,8 +2,21 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
-import { getDbPath, withDb } from "./db.js";
+import { analyzeDocumentWithAi, type DocumentAiExtractOptions } from "./aiExtractor.js";
+import {
+  askHealthAnalyst,
+  deleteChatSession,
+  getChatMessages,
+  listChatSessions,
+  listOllamaModels,
+  previewMaskedPrompt,
+  testAiConnection,
+  type AiAskRequest,
+} from "./aiService.js";
+import { readAiSettingsPublic, saveAiSettings, type AiSettings } from "./aiSettings.js";
+import { getDbPath, withDb, withWriteDb } from "./db.js";
 import { importPdfBuffer, MAX_PDF_BYTES, type ImportTarget } from "./importPdf.js";
+import { isValidPdfJsAssetKind, readPdfJsAsset } from "./pdfjsAssets.js";
 
 interface SyncState {
   running: boolean;
@@ -40,6 +53,118 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
     "Cache-Control": "no-store",
   });
   res.end(body);
+}
+
+function readJsonBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let aborted = false;
+
+    req.on("data", (chunk: Buffer) => {
+      if (aborted) return;
+      total += chunk.length;
+      if (total > maxBytes) {
+        aborted = true;
+        chunks.length = 0;
+        reject(Object.assign(new Error("Request body exceeds size limit."), { statusCode: 413 }));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on("error", (err) => {
+      if (!aborted) reject(err);
+    });
+    req.on("end", () => {
+      if (aborted) return;
+      try {
+        const raw = Buffer.concat(chunks).toString("utf-8").trim();
+        if (!raw) {
+          resolve({});
+          return;
+        }
+        const parsed: unknown = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+          reject(Object.assign(new Error("Expected JSON object body."), { statusCode: 400 }));
+          return;
+        }
+        resolve(parsed as Record<string, unknown>);
+      } catch {
+        reject(Object.assign(new Error("Invalid JSON body."), { statusCode: 400 }));
+      }
+    });
+  });
+}
+
+function formatBackupTimestamp(d: Date): string {
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+function getVaultMeta(): { dbSizeBytes: number; journalMode: string | null } {
+  const dbPath = getDbPath();
+  let dbSizeBytes = 0;
+  try {
+    dbSizeBytes = fs.existsSync(dbPath) ? fs.statSync(dbPath).size : 0;
+  } catch {
+    dbSizeBytes = 0;
+  }
+  let journalMode: string | null = null;
+  try {
+    journalMode = withDb((db) => {
+      const row = db.prepare("PRAGMA journal_mode").get() as { journal_mode?: string } | undefined;
+      return row?.journal_mode ?? null;
+    });
+  } catch {
+    journalMode = null;
+  }
+  return { dbSizeBytes, journalMode };
+}
+
+function listVaultBackups(): Array<{ filename: string; path: string; sizeBytes: number; createdAt: string }> {
+  const backupsDir = path.join(path.dirname(getDbPath()), "backups");
+  if (!fs.existsSync(backupsDir)) return [];
+  const entries: Array<{ filename: string; path: string; sizeBytes: number; createdAt: string; mtimeMs: number }> = [];
+  for (const dirent of fs.readdirSync(backupsDir, { withFileTypes: true })) {
+    if (!dirent.isFile() || !dirent.name.toLowerCase().endsWith(".db")) continue;
+    const full = path.join(backupsDir, dirent.name);
+    try {
+      const st = fs.statSync(full);
+      entries.push({
+        filename: dirent.name,
+        path: full,
+        sizeBytes: st.size,
+        createdAt: st.mtime.toISOString(),
+        mtimeMs: st.mtimeMs,
+      });
+    } catch {
+      // ignore unreadable entry
+    }
+  }
+  return entries
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+    .map(({ filename, path: p, sizeBytes, createdAt }) => ({ filename, path: p, sizeBytes, createdAt }));
+}
+
+function buildContentDisposition(filename: string): string {
+  const asciiFallback =
+    filename
+      .normalize("NFKD")
+      .replace(/[^\x20-\x7E]/g, "-")
+      .replace(/["\\]/g, "_")
+      .trim() || "document";
+  const utf8Encoded = encodeURIComponent(filename).replace(
+    /[!'()*]/g,
+    (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+  return `inline; filename="${asciiFallback}"; filename*=UTF-8''${utf8Encoded}`;
+}
+
+function pdfjsAssetMime(filename: string): string {
+  const lower = filename.toLowerCase();
+  if (lower.endsWith(".wasm")) return "application/wasm";
+  if (lower.endsWith(".ttf")) return "font/ttf";
+  return "application/octet-stream";
 }
 
 function clampInt(raw: string | null, def: number, min: number, max: number): number {
@@ -194,8 +319,429 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
     return true;
   }
 
+  const docAiExtractMatch = /^\/api\/documents\/(\d+)\/ai-extract$/.exec(pathname);
+  if (docAiExtractMatch && req.method === "POST") {
+    if (syncState.running) {
+      sendJson(res, 409, {
+        error: "Sync is currently running. Please wait for it to finish before running AI Extract.",
+      });
+      return true;
+    }
+    const id = Number(docAiExtractMatch[1]);
+    void readJsonBody(req)
+      .then(async (body) => {
+        const result = await analyzeDocumentWithAi(id, body as DocumentAiExtractOptions);
+        sendJson(res, 200, result);
+      })
+      .catch((err: unknown) => {
+        const status =
+          err &&
+          typeof err === "object" &&
+          "statusCode" in err &&
+          typeof (err as { statusCode?: unknown }).statusCode === "number"
+            ? (err as { statusCode: number }).statusCode
+            : 500;
+        sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
+      });
+    return true;
+  }
+
+  const docOcrMatch = /^\/api\/documents\/(\d+)\/ocr$/.exec(pathname);
+  if (docOcrMatch && req.method === "PUT") {
+    if (syncState.running) {
+      sendJson(res, 409, { error: "Sync is currently running. Please wait for it to finish before saving OCR." });
+      return true;
+    }
+    const id = Number(docOcrMatch[1]);
+    void readJsonBody(req)
+      .then((body) => {
+        const rawText = typeof body.text === "string" ? body.text : "";
+        const trimmed = rawText.trim();
+        const rawPageCount = body.pageCount;
+        const pageCount =
+          typeof rawPageCount === "number" && Number.isInteger(rawPageCount) && rawPageCount > 0
+            ? rawPageCount
+            : 0;
+
+        const updated = withWriteDb((db) => {
+          const existing = db.prepare("SELECT id FROM documents WHERE id = ?").get(id) as { id: number } | undefined;
+          if (!existing) return null;
+
+          if (trimmed.length > 0) {
+            db.prepare(
+              `UPDATE documents
+               SET extracted_text = ?,
+                   ocr_char_count = ?,
+                   needs_vision_ocr = 0,
+                   extraction_status = 'local_ocr',
+                   page_count = CASE WHEN page_count = 0 AND ? > 0 THEN ? ELSE page_count END
+               WHERE id = ?`
+            ).run(trimmed, trimmed.length, pageCount, pageCount, id);
+          } else {
+            db.prepare(
+              `UPDATE documents
+               SET needs_vision_ocr = 0,
+                   extraction_status = 'ocr_no_text',
+                   page_count = CASE WHEN page_count = 0 AND ? > 0 THEN ? ELSE page_count END
+               WHERE id = ?`
+            ).run(pageCount, pageCount, id);
+          }
+
+          return db
+            .prepare(
+              "SELECT id, ocr_char_count, extraction_status, needs_vision_ocr, page_count FROM documents WHERE id = ?"
+            )
+            .get(id) as {
+            id: number;
+            ocr_char_count: number;
+            extraction_status: string;
+            needs_vision_ocr: number;
+            page_count: number;
+          };
+        });
+
+        if (!updated) {
+          sendJson(res, 404, { error: "Document not found" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, ...updated });
+      })
+      .catch((err: unknown) => {
+        const status =
+          err && typeof err === "object" && "statusCode" in err && typeof (err as { statusCode?: unknown }).statusCode === "number"
+            ? (err as { statusCode: number }).statusCode
+            : 500;
+        sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
+      });
+    return true;
+  }
+
+  const docPatchMatch = /^\/api\/documents\/(\d+)$/.exec(pathname);
+  if (docPatchMatch && req.method === "PATCH") {
+    if (syncState.running) {
+      sendJson(res, 409, { error: "Sync is currently running. Please wait for it to finish before editing metadata." });
+      return true;
+    }
+    const id = Number(docPatchMatch[1]);
+    void readJsonBody(req)
+      .then((body) => {
+        const updates: string[] = [];
+        const params: Array<string | number | null> = [];
+
+        if ("title" in body) {
+          const val = body.title == null ? null : String(body.title).trim() || null;
+          updates.push("title = ?");
+          params.push(val);
+        }
+        if ("doc_date" in body) {
+          const rawDate = body.doc_date == null ? "" : String(body.doc_date).trim();
+          if (rawDate && !/^\d{4}-\d{2}-\d{2}$/.test(rawDate)) {
+            sendJson(res, 400, { error: "doc_date must be empty or YYYY-MM-DD." });
+            return;
+          }
+          updates.push("doc_date = ?");
+          params.push(rawDate || null);
+          if (rawDate) {
+            updates.push("date_source = ?");
+            params.push("manual");
+          }
+        }
+        if ("category" in body) {
+          const val = String(body.category ?? "").trim();
+          if (!val) {
+            sendJson(res, 400, { error: "category cannot be empty." });
+            return;
+          }
+          updates.push("category = ?");
+          params.push(val);
+        }
+        if ("doc_type" in body) {
+          const val = String(body.doc_type ?? "").trim();
+          if (!val) {
+            sendJson(res, 400, { error: "doc_type cannot be empty." });
+            return;
+          }
+          updates.push("doc_type = ?");
+          params.push(val);
+        }
+        if ("provider" in body) {
+          const val = body.provider == null ? null : String(body.provider).trim() || null;
+          updates.push("provider = ?");
+          params.push(val);
+        }
+        if ("facility" in body) {
+          const val = body.facility == null ? null : String(body.facility).trim() || null;
+          updates.push("facility = ?");
+          params.push(val);
+        }
+        if ("summary" in body) {
+          const val = body.summary == null ? null : String(body.summary).trim() || null;
+          updates.push("summary = ?");
+          params.push(val);
+        }
+
+        const doc = withWriteDb((db) => {
+          const existing = db.prepare("SELECT id FROM documents WHERE id = ?").get(id);
+          if (!existing) return null;
+          if (updates.length > 0) {
+            params.push(id);
+            db.prepare(`UPDATE documents SET ${updates.join(", ")} WHERE id = ?`).run(...params);
+          }
+          return db.prepare("SELECT * FROM documents WHERE id = ?").get(id);
+        });
+
+        if (!doc) {
+          sendJson(res, 404, { error: "Document not found" });
+          return;
+        }
+        sendJson(res, 200, { ok: true, doc });
+      })
+      .catch((err: unknown) => {
+        const status =
+          err && typeof err === "object" && "statusCode" in err && typeof (err as { statusCode?: unknown }).statusCode === "number"
+            ? (err as { statusCode: number }).statusCode
+            : 500;
+        sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
+      });
+    return true;
+  }
+
+  if (pathname === "/api/vault/backup" && req.method === "POST") {
+    if (syncState.running) {
+      sendJson(res, 409, { error: "Sync is currently running. Please wait for it to finish before backing up." });
+      return true;
+    }
+    try {
+      const dbPath = getDbPath();
+      if (!fs.existsSync(dbPath)) {
+        sendJson(res, 404, { error: `Database file not found at ${dbPath}` });
+        return true;
+      }
+      const backupsDir = path.join(path.dirname(dbPath), "backups");
+      fs.mkdirSync(backupsDir, { recursive: true });
+      const ts = formatBackupTimestamp(new Date());
+      let filename = `health-${ts}.db`;
+      let dest = path.join(backupsDir, filename);
+      let suffix = 2;
+      while (fs.existsSync(dest)) {
+        filename = `health-${ts}-${suffix}.db`;
+        dest = path.join(backupsDir, filename);
+        suffix += 1;
+      }
+      fs.copyFileSync(dbPath, dest);
+      const st = fs.statSync(dest);
+      sendJson(res, 200, {
+        ok: true,
+        filename,
+        path: dest,
+        sizeBytes: st.size,
+        createdAt: st.mtime.toISOString(),
+      });
+    } catch (err) {
+      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+    return true;
+  }
+
+  if (pathname === "/api/ai/settings" && req.method === "PUT") {
+    void readJsonBody(req)
+      .then((body) => {
+        const updated = saveAiSettings(body as Partial<AiSettings>);
+        sendJson(res, 200, updated);
+      })
+      .catch((err: unknown) => {
+        const status =
+          err && typeof err === "object" && "statusCode" in err && typeof (err as { statusCode?: unknown }).statusCode === "number"
+            ? (err as { statusCode: number }).statusCode
+            : 500;
+        sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
+      });
+    return true;
+  }
+
+  if (pathname === "/api/ai/test" && req.method === "POST") {
+    void testAiConnection()
+      .then((result) => sendJson(res, 200, result))
+      .catch((err: unknown) => {
+        sendJson(res, 500, { ok: false, message: err instanceof Error ? err.message : String(err) });
+      });
+    return true;
+  }
+
+  if (pathname === "/api/ai/preview-mask" && req.method === "POST") {
+    void readJsonBody(req)
+      .then((body) => {
+        const result = previewMaskedPrompt(body as unknown as AiAskRequest);
+        sendJson(res, 200, result);
+      })
+      .catch((err: unknown) => {
+        const status =
+          err && typeof err === "object" && "statusCode" in err && typeof (err as { statusCode?: unknown }).statusCode === "number"
+            ? (err as { statusCode: number }).statusCode
+            : 500;
+        sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
+      });
+    return true;
+  }
+
+  if (pathname === "/api/ai/ask" && req.method === "POST") {
+    if (syncState.running) {
+      sendJson(res, 409, { error: "Sync is currently running. Please wait for it to finish before asking the AI Analyst." });
+      return true;
+    }
+    void readJsonBody(req)
+      .then(async (body) => {
+        const result = await askHealthAnalyst(body as unknown as AiAskRequest);
+        sendJson(res, 200, result);
+      })
+      .catch((err: unknown) => {
+        const status =
+          err && typeof err === "object" && "statusCode" in err && typeof (err as { statusCode?: unknown }).statusCode === "number"
+            ? (err as { statusCode: number }).statusCode
+            : 500;
+        sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
+      });
+    return true;
+  }
+
+  const aiChatDeleteMatch = /^\/api\/ai\/chats\/(\d+)$/.exec(pathname);
+  if (aiChatDeleteMatch && req.method === "DELETE") {
+    if (syncState.running) {
+      sendJson(res, 409, { error: "Sync is currently running. Please wait for it to finish." });
+      return true;
+    }
+    try {
+      const deleted = deleteChatSession(Number(aiChatDeleteMatch[1]));
+      sendJson(res, 200, { ok: deleted });
+    } catch (err) {
+      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+    return true;
+  }
+
   if (req.method !== "GET" && req.method !== "HEAD") {
     sendJson(res, 405, { error: "Method not allowed (read-only server)" });
+    return true;
+  }
+
+  if (pathname === "/api/ai/settings") {
+    try {
+      sendJson(res, 200, readAiSettingsPublic());
+    } catch (err) {
+      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+    return true;
+  }
+
+  if (pathname === "/api/ai/ollama-models") {
+    const baseUrl = url.searchParams.get("baseUrl") || undefined;
+    void listOllamaModels(baseUrl)
+      .then((models) => sendJson(res, 200, { models }))
+      .catch((err: unknown) => {
+        sendJson(res, 502, { error: err instanceof Error ? err.message : String(err) });
+      });
+    return true;
+  }
+
+  if (pathname === "/api/ai/chats") {
+    try {
+      sendJson(res, 200, { sessions: listChatSessions() });
+    } catch (err) {
+      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+    return true;
+  }
+
+  const aiChatMsgsMatch = /^\/api\/ai\/chats\/(\d+)\/messages$/.exec(pathname);
+  if (aiChatMsgsMatch) {
+    try {
+      sendJson(res, 200, { messages: getChatMessages(Number(aiChatMsgsMatch[1])) });
+    } catch (err) {
+      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+    return true;
+  }
+
+  const pdfjsMatch = /^\/api\/pdfjs\/([^/]+)\/([^/]+)$/.exec(pathname);
+  if (pdfjsMatch) {
+    const kind = decodeURIComponent(pdfjsMatch[1]);
+    const filename = decodeURIComponent(pdfjsMatch[2]);
+    if (!isValidPdfJsAssetKind(kind)) {
+      sendJson(res, 400, { error: "Invalid pdfjs asset kind" });
+      return true;
+    }
+    void readPdfJsAsset(kind, filename)
+      .then((buf) => {
+        res.writeHead(200, {
+          "Content-Type": pdfjsAssetMime(filename),
+          "Content-Length": buf.length,
+          "Cache-Control": "public, max-age=86400",
+        });
+        if (req.method === "HEAD") {
+          res.end();
+        } else {
+          res.end(buf);
+        }
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        const code = msg.includes("Invalid") || msg.includes("Blocked") ? 400 : 404;
+        sendJson(res, code, { error: msg });
+      });
+    return true;
+  }
+
+  if (pathname === "/api/vault/status") {
+    try {
+      const dbPath = getDbPath();
+      const syncScriptPath = path.join(path.dirname(dbPath), "sync_all.ps1");
+      const { dbSizeBytes, journalMode } = getVaultMeta();
+      const details = withDb((db) => {
+        const documents = (db.prepare("SELECT COUNT(*) AS c FROM documents").get() as { c: number }).c;
+        const needsOcr = (
+          db.prepare("SELECT COUNT(*) AS c FROM documents WHERE needs_vision_ocr = 1").get() as { c: number }
+        ).c;
+        const labResults = (db.prepare("SELECT COUNT(*) AS c FROM lab_results").get() as { c: number }).c;
+        const events = (db.prepare("SELECT COUNT(*) AS c FROM events").get() as { c: number }).c;
+        const recentIngestRuns = db
+          .prepare(
+            `SELECT id, run_at, source, files_scanned, files_added, rows_added, notes
+             FROM ingest_runs
+             ORDER BY id DESC
+             LIMIT 15`
+          )
+          .all();
+        return {
+          counts: {
+            documents,
+            needs_ocr: needsOcr,
+            lab_results: labResults,
+            events,
+          },
+          recentIngestRuns,
+        };
+      });
+      sendJson(res, 200, {
+        dbPath,
+        dbSizeBytes,
+        journalMode,
+        counts: details.counts,
+        syncScriptExists: fs.existsSync(syncScriptPath),
+        syncState,
+        recentIngestRuns: details.recentIngestRuns,
+      });
+    } catch (err) {
+      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
+    return true;
+  }
+
+  if (pathname === "/api/vault/backups") {
+    try {
+      sendJson(res, 200, { backups: listVaultBackups() });
+    } catch (err) {
+      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
+    }
     return true;
   }
 
@@ -203,6 +749,9 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
     if (pathname === "/api/overview") {
       const data = withDb((db) => {
         const docsTotal = (db.prepare("SELECT COUNT(*) AS c FROM documents").get() as { c: number }).c;
+        const needsOcrCount = (
+          db.prepare("SELECT COUNT(*) AS c FROM documents WHERE needs_vision_ocr = 1").get() as { c: number }
+        ).c;
         const labsTotal = (db.prepare("SELECT COUNT(*) AS c FROM lab_results").get() as { c: number }).c;
         const distinctBiomarkers = (
           db.prepare("SELECT COUNT(DISTINCT canonical_name) AS c FROM lab_results").get() as { c: number }
@@ -273,10 +822,14 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
           .prepare("SELECT category, COUNT(*) AS count FROM documents GROUP BY category ORDER BY count DESC")
           .all();
 
+        const meta = getVaultMeta();
         return {
           dbPath: getDbPath(),
+          dbSizeBytes: meta.dbSizeBytes,
+          journalMode: meta.journalMode,
           counts: {
             documents: docsTotal,
+            needs_ocr: needsOcrCount,
             lab_results: labsTotal,
             distinct_biomarkers: distinctBiomarkers,
             abnormal_labs: abnormalLabsCount,
@@ -629,7 +1182,8 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
       const q = (url.searchParams.get("q") || "").trim();
       const category = (url.searchParams.get("category") || "all").trim();
       const docType = (url.searchParams.get("doc_type") || "").trim();
-      const limit = clampInt(url.searchParams.get("limit"), 100, 1, 500);
+      const needsOcr = url.searchParams.get("needs_ocr") === "true";
+      const limit = clampInt(url.searchParams.get("limit"), 100, 1, 1000);
 
       const data = withDb((db) => {
         const clauses: string[] = [];
@@ -642,6 +1196,9 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
           clauses.push("d.doc_type = ?");
           params.push(docType);
         }
+        if (needsOcr) {
+          clauses.push("d.needs_vision_ocr = 1");
+        }
         const extraWhere = clauses.length > 0 ? " AND " + clauses.join(" AND ") : "";
 
         let rows: Array<Record<string, unknown>>;
@@ -652,7 +1209,8 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
             rows = db
               .prepare(
                 `SELECT d.id, d.doc_date, d.category, d.doc_type, d.provider, d.facility,
-                        d.filename, d.file_ext, d.page_count, d.extraction_status, d.summary,
+                        d.title, d.filename, d.file_ext, d.page_count, d.ocr_char_count,
+                        d.needs_vision_ocr, d.extraction_status, d.summary,
                         snippet(documents_fts, 6, '[[', ']]', '...', 24) AS match_snippet
                  FROM documents_fts
                  JOIN documents d ON d.id = documents_fts.rowid
@@ -668,7 +1226,8 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
           rows = db
             .prepare(
               `SELECT d.id, d.doc_date, d.category, d.doc_type, d.provider, d.facility,
-                      d.filename, d.file_ext, d.page_count, d.extraction_status, d.summary,
+                      d.title, d.filename, d.file_ext, d.page_count, d.ocr_char_count,
+                      d.needs_vision_ocr, d.extraction_status, d.summary,
                       d.summary AS match_snippet
                FROM documents d
                WHERE 1=1 ${extraWhere}
@@ -682,7 +1241,11 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
           .prepare("SELECT doc_type, COUNT(*) AS count FROM documents GROUP BY doc_type ORDER BY count DESC")
           .all();
 
-        return { rows, docTypes };
+        const needsOcrCount = (
+          db.prepare("SELECT COUNT(*) AS c FROM documents WHERE needs_vision_ocr = 1").get() as { c: number }
+        ).c;
+
+        return { rows, docTypes, needsOcrCount };
       });
       sendJson(res, 200, data);
       return true;
@@ -707,11 +1270,11 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
         return true;
       }
       const mime = mimeForExt(doc.file_ext || path.extname(doc.source_path));
-      const safeName = doc.filename.replace(/["\r\n]/g, "_");
       res.writeHead(200, {
         "Content-Type": mime,
         "Content-Length": stat.size,
-        "Content-Disposition": `inline; filename="${safeName}"`,
+        "Content-Disposition": buildContentDisposition(doc.filename),
+        "Accept-Ranges": "none",
       });
       if (req.method === "HEAD") {
         res.end();

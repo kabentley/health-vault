@@ -22,3 +22,15 @@ export function withDb<T>(fn: (db: DatabaseSync) => T): T {
     db.close();
   }
 }
+
+export function withWriteDb<T>(fn: (db: DatabaseSync) => T): T {
+  const db = new DatabaseSync(currentDbPath);
+  try {
+    db.exec(
+      "PRAGMA journal_mode = DELETE; PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;"
+    );
+    return fn(db);
+  } finally {
+    db.close();
+  }
+}

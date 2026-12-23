@@ -9,14 +9,18 @@
     "build:client": "vite build",
     "build:server": "tsc -p tsconfig.server.json",
     "build": "tsc -p tsconfig.json --noEmit && npm run build:client && npm run build:server",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.server.json --noEmit",
+    "test": "vitest run",
     "start": "node dist-server/server/index.js",
     "electron": "electron ."
   },
   "dependencies": {
     "lucide-react": "^0.511.0",
+    "pdfjs-dist": "^5.3.31",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
-    "recharts": "^2.15.3"
+    "recharts": "^2.15.3",
+    "tesseract.js": "^6.0.1"
   },
   "devDependencies": {
     "@types/node": "^22.15.0",
@@ -25,6 +29,7 @@
     "@vitejs/plugin-react": "^4.4.1",
     "electron": "^35.7.5",
     "typescript": "^5.8.3",
-    "vite": "^6.3.5"
+    "vite": "^6.3.5",
+    "vitest": "^3.2.2"
   }
 }

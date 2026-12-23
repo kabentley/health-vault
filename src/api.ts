@@ -1,11 +1,23 @@
 import type {
+  AiAskRequest,
+  AiAskResponse,
+  AiSettingsPatch,
+  AiSettingsPublic,
+  BackupEntry,
   BiomarkerSummary,
+  ChatMessage,
+  ChatSession,
   DoctorPrepResponse,
+  DocumentAiExtractResult,
   DocumentDetailResponse,
   DocumentListItem,
+  DocumentMetadataPatch,
   LabRow,
+  MaskPreviewResult,
+  OllamaModelInfo,
   OverviewResponse,
   TimelineResponse,
+  VaultStatusResponse,
   VitalMetricMeta,
   VitalsSeriesResponse,
   WorkoutsResponse,
@@ -54,16 +66,193 @@ export function getDocuments(
   q = "",
   category = "all",
   docType = "",
-  limit = 150
-): Promise<{ rows: DocumentListItem[]; docTypes: Array<{ doc_type: string; count: number }> }> {
+  limit = 150,
+  needsOcr = false
+): Promise<{
+  rows: DocumentListItem[];
+  docTypes: Array<{ doc_type: string; count: number }>;
+  needsOcrCount: number;
+}> {
   const params = new URLSearchParams({ category, limit: String(limit) });
   if (q) params.set("q", q);
   if (docType) params.set("doc_type", docType);
+  if (needsOcr) params.set("needs_ocr", "true");
   return fetchJson(`/api/documents?${params.toString()}`);
 }
 
 export function getDocumentDetail(id: number): Promise<DocumentDetailResponse> {
   return fetchJson(`/api/documents/${id}`);
+}
+
+export async function saveDocumentOcr(
+  id: number,
+  text: string,
+  pageCount?: number | null
+): Promise<{
+  ok: boolean;
+  id: number;
+  ocr_char_count: number;
+  extraction_status: string;
+  needs_vision_ocr: number;
+  page_count: number;
+}> {
+  const res = await fetch(`/api/documents/${id}/ocr`, {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text, pageCount: pageCount ?? null }),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`HTTP ${res.status}: ${body}`);
+  }
+  return (await res.json()) as {
+    ok: boolean;
+    id: number;
+    ocr_char_count: number;
+    extraction_status: string;
+    needs_vision_ocr: number;
+    page_count: number;
+  };
+}
+
+export async function updateDocumentMetadata(
+  id: number,
+  patch: DocumentMetadataPatch
+): Promise<{ ok: boolean; doc: DocumentDetailResponse["doc"] }> {
+  const res = await fetch(`/api/documents/${id}`, {
+    method: "PATCH",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`HTTP ${res.status}: ${body}`);
+  }
+  return (await res.json()) as { ok: boolean; doc: DocumentDetailResponse["doc"] };
+}
+
+export function getVaultStatus(): Promise<VaultStatusResponse> {
+  return fetchJson("/api/vault/status");
+}
+
+export function getVaultBackups(): Promise<{ backups: BackupEntry[] }> {
+  return fetchJson("/api/vault/backups");
+}
+
+export async function createVaultBackup(): Promise<{ ok: boolean } & BackupEntry> {
+  const res = await fetch("/api/vault/backup", { method: "POST" });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`HTTP ${res.status}: ${body}`);
+  }
+  return (await res.json()) as { ok: boolean } & BackupEntry;
+}
+
+export function getAiSettings(): Promise<AiSettingsPublic> {
+  return fetchJson("/api/ai/settings");
+}
+
+export async function saveAiSettings(patch: AiSettingsPatch): Promise<AiSettingsPublic> {
+  const res = await fetch("/api/ai/settings", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(patch),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`HTTP ${res.status}: ${body}`);
+  }
+  return (await res.json()) as AiSettingsPublic;
+}
+
+export async function listOllamaModels(baseUrl?: string): Promise<OllamaModelInfo[]> {
+  const qs = baseUrl ? `?baseUrl=${encodeURIComponent(baseUrl)}` : "";
+  const res = await fetchJson<{ models: OllamaModelInfo[] }>(`/api/ai/ollama-models${qs}`);
+  return res.models ?? [];
+}
+
+export async function testAiConnection(): Promise<{ ok: boolean; message: string }> {
+  const res = await fetch("/api/ai/test", { method: "POST" });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`HTTP ${res.status}: ${body}`);
+  }
+  return (await res.json()) as { ok: boolean; message: string };
+}
+
+export async function previewAiMask(req: AiAskRequest): Promise<MaskPreviewResult> {
+  const res = await fetch("/api/ai/preview-mask", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`HTTP ${res.status}: ${body}`);
+  }
+  return (await res.json()) as MaskPreviewResult;
+}
+
+export async function askAi(req: AiAskRequest): Promise<AiAskResponse> {
+  const res = await fetch("/api/ai/ask", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(req),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    let msg = body;
+    try {
+      const parsed = JSON.parse(body) as { error?: string };
+      if (parsed.error) msg = parsed.error;
+    } catch {
+      // keep raw text
+    }
+    throw new Error(msg || `HTTP ${res.status}`);
+  }
+  return (await res.json()) as AiAskResponse;
+}
+
+export async function listAiChats(): Promise<ChatSession[]> {
+  const res = await fetchJson<{ sessions: ChatSession[] }>("/api/ai/chats");
+  return res.sessions ?? [];
+}
+
+export async function getAiChatMessages(sessionId: number): Promise<ChatMessage[]> {
+  const res = await fetchJson<{ messages: ChatMessage[] }>(`/api/ai/chats/${sessionId}/messages`);
+  return res.messages ?? [];
+}
+
+export async function deleteAiChat(sessionId: number): Promise<{ ok: boolean }> {
+  const res = await fetch(`/api/ai/chats/${sessionId}`, { method: "DELETE" });
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`HTTP ${res.status}: ${body}`);
+  }
+  return (await res.json()) as { ok: boolean };
+}
+
+export async function extractDocumentWithAi(
+  id: number,
+  options?: { piiMaskingEnabled?: boolean; piiStrictMode?: boolean }
+): Promise<DocumentAiExtractResult> {
+  const res = await fetch(`/api/documents/${id}/ai-extract`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(options ?? {}),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    let msg = body;
+    try {
+      const parsed = JSON.parse(body) as { error?: string };
+      if (parsed.error) msg = parsed.error;
+    } catch {
+      // keep raw text
+    }
+    throw new Error(msg || `HTTP ${res.status}`);
+  }
+  return (await res.json()) as DocumentAiExtractResult;
 }
 
 export function getTimeline(category = "", q = "", limit = 350): Promise<TimelineResponse> {
