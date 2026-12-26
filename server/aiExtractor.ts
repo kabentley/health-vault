@@ -1,10 +1,11 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { callAiProvider, getProviderConfig } from "./aiService.js";
+import { callAiProvider, collectVaultPhiContext, getProviderConfig } from "./aiService.js";
 import { readAiSettings } from "./aiSettings.js";
-import { getDbPath, withDb, withWriteDb } from "./db.js";
-import { maskPhi } from "./phiMasker.js";
+import { getDbPath, isVaultEncrypted, withDb, withWriteDb } from "./db.js";
+import { categoryForDocType, isGenericDocumentTitle } from "./documentClassifier.js";
+import { maskPhi, unmaskPhi } from "./phiMasker.js";
 
 export const VALID_DOC_TYPES = new Set([
   "lab",
@@ -67,6 +68,7 @@ const EXTRACT_SYSTEM_PROMPT = [
   `{
   "doc_date": "YYYY-MM-DD or null (collection/visit/service/report date; never patient DOB)",
   "doc_type": "one of: lab, physical, procedure, pathology, imaging, blood_pressure, dental, pharmacy, clinical_note, insurance, medicare, receipt, prep, other",
+  "title": "concise human-readable title (e.g., 'Quest Diagnostics — Cardiometabolic Lab Panel (2026)') or null",
   "provider": "physician/clinician name or null",
   "facility": "hospital/lab/clinic/insurer name or null",
   "summary": "concise 1-3 sentence factual clinical summary",
@@ -104,7 +106,7 @@ const EXTRACT_SYSTEM_PROMPT = [
     }
   ]
 }`,
-  "Preserve masked placeholder tokens like [SSN-1], [MRN-1], [MEMBER-ID-1], [DOB-1] verbatim if referenced.",
+  "Preserve masked placeholder tokens like [PATIENT-1], [SURNAME-1], [SSN-1], [MRN-1], [MEMBER-ID-1], [DOB-1], [PHONE-1], [EMAIL-1], [ADDR-1], [ORDER-1] verbatim if referenced.",
   "Never invent values not explicitly stated in the document. Use empty arrays [] when a section has no items.",
 ].join("\n");
 
@@ -310,11 +312,14 @@ export function applyExtractedPayloadToDb(
   return withWriteDb((db) => {
     const docRow = db
       .prepare(
-        "SELECT id, doc_date, date_source, doc_type, provider, facility, summary FROM documents WHERE id = ?"
+        "SELECT id, filename, title, category, doc_date, date_source, doc_type, provider, facility, summary FROM documents WHERE id = ?"
       )
       .get(docId) as
       | {
           id: number;
+          filename: string;
+          title: string | null;
+          category: string;
           doc_date: string | null;
           date_source: string | null;
           doc_type: string;
@@ -331,6 +336,7 @@ export function applyExtractedPayloadToDb(
     const aiDate = parseValidDate(data.doc_date, cfg.dobExcludeDates);
     const rawType = typeof data.doc_type === "string" ? data.doc_type.trim().toLowerCase() : "";
     const aiType = VALID_DOC_TYPES.has(rawType) ? rawType : "";
+    const aiTitle = typeof data.title === "string" ? data.title.trim() : "";
     const aiProvider = typeof data.provider === "string" ? data.provider.trim() : "";
     const aiFacility = typeof data.facility === "string" ? data.facility.trim() : "";
     const aiSummary = typeof data.summary === "string" ? data.summary.trim() : "";
@@ -340,6 +346,7 @@ export function applyExtractedPayloadToDb(
     const improveDate = Boolean(
       aiDate &&
         (aiDate.length > existingDate.length ||
+          existingSrc === "auto" ||
           existingSrc === "file_mtime" ||
           existingSrc === "filename" ||
           existingSrc === "filename_year" ||
@@ -348,6 +355,11 @@ export function applyExtractedPayloadToDb(
     const newDate = improveDate ? aiDate : existingDate || null;
     const newDateSrc = improveDate ? "ai_structured" : existingSrc || null;
     const newType = aiType && aiType !== "other" ? aiType : docRow.doc_type;
+    const mappedCat = aiType && aiType !== "other" ? categoryForDocType(newType, "") : docRow.category;
+    const newCategory =
+      mappedCat === "admin" || mappedCat === "prep" ? mappedCat : docRow.category;
+    const newTitle =
+      aiTitle && isGenericDocumentTitle(docRow.title, docRow.filename) ? aiTitle : docRow.title;
     const newProvider = aiProvider || docRow.provider;
     const newFacility = aiFacility || docRow.facility;
     const newSummary = aiSummary || docRow.summary;
@@ -366,11 +378,13 @@ export function applyExtractedPayloadToDb(
              doc_date = ?,
              date_source = ?,
              doc_type = ?,
+             category = ?,
+             title = ?,
              provider = ?,
              facility = ?,
              extraction_status = 'ai_structured'
          WHERE id = ?`
-      ).run(newSummary, newDate, newDateSrc, newType, newProvider, newFacility, docId);
+      ).run(newSummary, newDate, newDateSrc, newType, newCategory, newTitle, newProvider, newFacility, docId);
 
       const labStmt = db.prepare(
         `INSERT OR IGNORE INTO lab_results (
@@ -558,7 +572,7 @@ export async function analyzeDocumentWithAi(
   }
 
   const settings = readAiSettings();
-  const providerCfg = getProviderConfig(settings);
+  const providerCfg = getProviderConfig(settings, "extract");
   const useMask = options.piiMaskingEnabled ?? settings.piiMaskingEnabled;
   const strict = options.piiStrictMode ?? settings.piiStrictMode;
 
@@ -573,8 +587,13 @@ export async function analyzeDocumentWithAi(
     rawText.slice(0, 36_000),
   ].join("\n");
 
-  const masked = useMask
-    ? maskPhi(userPayload, { strict })
+  const phiCtx = useMask ? collectVaultPhiContext(settings) : null;
+  const masked = useMask && phiCtx
+    ? maskPhi(userPayload, {
+        strict,
+        patientNames: phiCtx.patientNames,
+        dobDates: phiCtx.dobDates,
+      })
     : { maskedText: userPayload, redactionCount: 0, tokenTypes: {}, map: new Map<string, string>() };
 
   const responseText = await callAiProvider({
@@ -585,11 +604,27 @@ export async function analyzeDocumentWithAi(
   });
 
   const parsed = parseJsonObjectFromText(responseText);
+  if (useMask && masked.map.size > 0) {
+    if (typeof parsed.title === "string") {
+      parsed.title = unmaskPhi(parsed.title, masked.map);
+    }
+    if (typeof parsed.summary === "string") {
+      parsed.summary = unmaskPhi(parsed.summary, masked.map);
+    }
+    if (Array.isArray(parsed.events)) {
+      for (const item of parsed.events) {
+        if (!item || typeof item !== "object") continue;
+        const ev = item as Record<string, unknown>;
+        if (typeof ev.title === "string") ev.title = unmaskPhi(ev.title, masked.map);
+        if (typeof ev.findings === "string") ev.findings = unmaskPhi(ev.findings, masked.map);
+      }
+    }
+  }
   const vaultCfg = loadVaultExtractorConfig();
   const applied = applyExtractedPayloadToDb(docId, parsed, vaultCfg);
 
   let savedExtractionPath: string | null = null;
-  if (options.persistJson !== false && doc.sha256) {
+  if (options.persistJson !== false && doc.sha256 && !isVaultEncrypted()) {
     try {
       const extractionsDir = path.join(path.dirname(getDbPath()), "extractions");
       fs.mkdirSync(extractionsDir, { recursive: true });

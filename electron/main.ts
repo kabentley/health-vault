@@ -3,9 +3,24 @@ import fs from "node:fs";
 import type http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { getDbPath, setDbPath, withDb } from "../server/db.js";
+import { cleanupEphemeralImaging, getImagingFolderForDocument } from "../server/archiveExtractor.js";
+import {
+  closeVault,
+  DEFAULT_LEGACY_DB_PATH,
+  getDbPath,
+  isPlaintextSqliteFile,
+  isVaultEncrypted,
+  openPlaintextVault,
+  setDbPath,
+  withDb,
+} from "../server/db.js";
+import { importHealthDataFile } from "../server/importAppleHealth.js";
 import { importPdfPaths } from "../server/importPdf.js";
+import { expandPathsForImport, importFileIntoEncryptedVault } from "../server/importVault.js";
 import { startServer } from "../server/index.js";
+import { getAllowedCleanupPaths } from "../server/looseFilesCleanup.js";
+import { configureVaultHooks, getSecondaryBackupDir } from "../server/routes.js";
+import { exportVaultDocumentsAsZip } from "../server/vaultExport.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -493,19 +508,268 @@ async function pickAndSwitchDatabase(): Promise<string | null> {
   return null;
 }
 
-async function pickAndImportPdfs(): Promise<ReturnType<typeof importPdfPaths> | null> {
+async function importPathsIntoVault(rawPaths: string[]) {
+  const expanded = expandPathsForImport(rawPaths);
+  const encrypted = isVaultEncrypted();
+
+  if (!encrypted) {
+    const pdfs: string[] = [];
+    const nonPdfErrors: Array<{ filename: string; status: "error"; error?: string }> = [];
+    for (const fp of expanded) {
+      if (path.extname(fp).toLowerCase() === ".pdf") {
+        pdfs.push(fp);
+      } else {
+        nonPdfErrors.push({
+          filename: path.basename(fp),
+          status: "error",
+          error: "Only PDF files are supported in legacy plaintext mode",
+        });
+      }
+    }
+    const base =
+      pdfs.length > 0
+        ? importPdfPaths(pdfs, "manual")
+        : { imported: [], duplicates: [], errors: [] };
+    return {
+      imported: base.imported,
+      duplicates: base.duplicates,
+      errors: [...base.errors, ...nonPdfErrors],
+      healthImports: [],
+    };
+  }
+
+  const imported: Array<{
+    filename: string;
+    status: "imported";
+    sha256?: string;
+    docId?: number;
+    needsVisionOcr?: boolean;
+    title?: string;
+    category?: string;
+    docType?: string;
+    provider?: string | null;
+    facility?: string | null;
+    docDate?: string | null;
+  }> = [];
+  const duplicates: Array<{
+    filename: string;
+    status: "duplicate";
+    sha256?: string;
+    existingDocId?: number;
+    existingFilename?: string;
+  }> = [];
+  const errors: Array<{ filename: string; status: "error"; error?: string }> = [];
+  const healthImports: Array<Awaited<ReturnType<typeof importHealthDataFile>>> = [];
+
+  for (const fp of expanded) {
+    const ext = path.extname(fp).toLowerCase();
+    if (ext === ".zip" || ext === ".csv") {
+      try {
+        const healthRes = await importHealthDataFile(fp);
+        healthImports.push(healthRes);
+      } catch (err) {
+        errors.push({
+          filename: path.basename(fp),
+          status: "error",
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+      continue;
+    }
+
+    try {
+      const buf = fs.readFileSync(fp);
+      const r = await importFileIntoEncryptedVault(path.basename(fp), buf);
+      if (r.status === "imported") {
+        imported.push({
+          filename: r.filename,
+          status: "imported",
+          sha256: r.sha256,
+          docId: r.docId,
+          needsVisionOcr: r.needsVisionOcr,
+          title: r.title,
+          category: r.category,
+          docType: r.docType,
+          provider: r.provider,
+          facility: r.facility,
+          docDate: r.docDate,
+        });
+      } else if (r.status === "duplicate") {
+        duplicates.push({
+          filename: r.filename,
+          status: "duplicate",
+          sha256: r.sha256,
+          existingDocId: r.existingDocId,
+          existingFilename: r.existingFilename,
+        });
+      } else {
+        errors.push({ filename: r.filename, status: "error", error: r.error });
+      }
+    } catch (err) {
+      errors.push({
+        filename: path.basename(fp),
+        status: "error",
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+  }
+
+  return { imported, duplicates, errors, healthImports };
+}
+
+async function pickAndImportPdfs() {
   if (!mainWindow || mainWindow.isDestroyed()) return null;
+  const encrypted = isVaultEncrypted();
   const res = await dialog.showOpenDialog(mainWindow, {
-    title: "Import Medical PDFs into HealthVault",
-    filters: [{ name: "PDF Documents", extensions: ["pdf"] }],
+    title: encrypted ? "Import Files into Encrypted HealthVault" : "Import Medical PDFs into HealthVault",
+    filters: encrypted
+      ? [
+          {
+            name: "Health Records, Imaging & Apple Health",
+            extensions: [
+              "pdf",
+              "docx",
+              "txt",
+              "md",
+              "7z",
+              "png",
+              "jpg",
+              "jpeg",
+              "webp",
+              "tif",
+              "tiff",
+              "bmp",
+              "zip",
+              "csv",
+            ],
+          },
+          { name: "All Files", extensions: ["*"] },
+        ]
+      : [{ name: "PDF Documents", extensions: ["pdf"] }],
     properties: ["openFile", "multiSelections"],
   });
   if (res.canceled || res.filePaths.length === 0) return null;
-  return importPdfPaths(res.filePaths, "manual");
+  return importPathsIntoVault(res.filePaths);
 }
 
 function registerIpcHandlers(): void {
   ipcMain.handle("vault:pickDatabase", () => pickAndSwitchDatabase());
+
+  ipcMain.handle("vault:pickVaultPath", async (_ev, mode: "open" | "create") => {
+    if (!mainWindow || mainWindow.isDestroyed()) return null;
+    if (mode === "create") {
+      const res = await dialog.showSaveDialog(mainWindow, {
+        title: "Choose Encrypted HealthVault Path",
+        defaultPath: path.join(path.dirname(getDbPath()), "health-vault.db"),
+        filters: [{ name: "HealthVault Database", extensions: ["db", "sqlite"] }],
+      });
+      return res.canceled ? null : res.filePath || null;
+    }
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: "Select HealthVault Database",
+      defaultPath: path.dirname(getDbPath()),
+      filters: [
+        { name: "SQLite Databases", extensions: ["db", "sqlite", "sqlite3"] },
+        { name: "All Files", extensions: ["*"] },
+      ],
+      properties: ["openFile"],
+    });
+    return res.canceled ? null : res.filePaths[0] || null;
+  });
+
+  ipcMain.handle("vault:pickBackupFolder", async () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return null;
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: "Choose Secondary Encrypted Backup Folder",
+      properties: ["openDirectory", "createDirectory"],
+    });
+    return res.canceled ? null : res.filePaths[0] || null;
+  });
+
+  ipcMain.handle("vault:exportAllZip", async () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return null;
+    const stamp = new Date().toISOString().slice(0, 10);
+    const res = await dialog.showSaveDialog(mainWindow, {
+      title: "Export Decrypted HealthVault Documents (ZIP)",
+      defaultPath: `health-vault-export-${stamp}.zip`,
+      filters: [{ name: "ZIP Archive", extensions: ["zip"] }],
+    });
+    if (res.canceled || !res.filePath) return null;
+    const result = exportVaultDocumentsAsZip(res.filePath);
+    return { path: res.filePath, ...result };
+  });
+
+  ipcMain.handle("vault:importAppleHealth", async () => {
+    if (!mainWindow || mainWindow.isDestroyed()) return { cancelled: true };
+    const res = await dialog.showOpenDialog(mainWindow, {
+      title: "Import Apple Health export.zip or Running CSV",
+      filters: [
+        { name: "Apple Health & Running Exports", extensions: ["zip", "csv"] },
+        { name: "All Files", extensions: ["*"] },
+      ],
+      properties: ["openFile"],
+    });
+    if (res.canceled || !res.filePaths[0]) return { cancelled: true };
+    const result = await importHealthDataFile(res.filePaths[0]);
+    return { cancelled: false, result };
+  });
+
+  ipcMain.handle("vault:importAppleHealthPath", async (_ev, rawPath: string) => {
+    if (typeof rawPath !== "string" || !rawPath.trim()) {
+      throw new Error("Invalid file path.");
+    }
+    const resolved = path.resolve(rawPath);
+    const ext = path.extname(resolved).toLowerCase();
+    if (ext !== ".zip" && ext !== ".csv") {
+      throw new Error(`Unsupported Apple Health / Running file type: ${ext || "(none)"}`);
+    }
+    if (!fs.existsSync(resolved)) {
+      throw new Error(`File not found: ${resolved}`);
+    }
+    return await importHealthDataFile(resolved);
+  });
+
+  ipcMain.handle("vault:trashLooseFiles", async (_ev, rawPaths: string[]) => {
+    const allowed = getAllowedCleanupPaths(getSecondaryBackupDir());
+    const moved: Array<{ path: string; sizeBytes: number }> = [];
+    const failed: Array<{ path: string; error: string }> = [];
+    let totalBytesFreed = 0;
+
+    const getSize = (target: string): number => {
+      try {
+        const st = fs.statSync(target);
+        if (st.isFile()) return st.size;
+        let sum = 0;
+        for (const ent of fs.readdirSync(target, { withFileTypes: true })) {
+          sum += getSize(path.join(target, ent.name));
+        }
+        return sum;
+      } catch {
+        return 0;
+      }
+    };
+
+    const requested = Array.isArray(rawPaths) ? rawPaths : [];
+    for (const raw of requested) {
+      if (typeof raw !== "string" || !raw.trim()) continue;
+      const resolved = path.resolve(raw);
+      if (!allowed.has(resolved.toLowerCase())) {
+        failed.push({ path: resolved, error: "Skipped: file was not in the SHA-256 verified cleanup list." });
+        continue;
+      }
+      if (!fs.existsSync(resolved)) continue;
+      try {
+        const sizeBytes = getSize(resolved);
+        await shell.trashItem(resolved);
+        moved.push({ path: resolved, sizeBytes });
+        totalBytesFreed += sizeBytes;
+      } catch (err) {
+        failed.push({ path: resolved, error: err instanceof Error ? err.message : String(err) });
+      }
+    }
+
+    return { moved, failed, totalBytesFreed };
+  });
 
   ipcMain.handle("vault:revealDatabase", () => {
     const db = getDbPath();
@@ -525,6 +789,17 @@ function registerIpcHandlers(): void {
     return false;
   });
 
+  ipcMain.handle("vault:openArchiveFolder", async (_ev, docId: number) => {
+    try {
+      const folder = getImagingFolderForDocument(Number(docId));
+      if (!folder || !fs.existsSync(folder)) return false;
+      await shell.openPath(folder);
+      return true;
+    } catch {
+      return false;
+    }
+  });
+
   ipcMain.handle("window:openDocument", (_ev, docId: number, page?: number) => {
     openDocumentWindow(Number(docId), page);
   });
@@ -534,6 +809,9 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle("import:pickPdfs", () => pickAndImportPdfs());
+  ipcMain.handle("import:importPaths", (_ev, rawPaths: string[]) =>
+    importPathsIntoVault(Array.isArray(rawPaths) ? rawPaths : [])
+  );
 }
 
 function buildMenu(): void {
@@ -638,6 +916,23 @@ async function createMainWindow(
   });
   apiServer = running.server;
   serverUrl = running.url;
+
+  configureVaultHooks({
+    onVaultOpened: (dbPath) => {
+      saveSettings({ dbPath });
+    },
+    onVaultLocked: () => {
+      closeAllViewerWindows();
+      cleanupEphemeralImaging();
+    },
+  });
+
+  if (isSmokeTest) {
+    const smokeDb = savedDb || DEFAULT_LEGACY_DB_PATH;
+    if (fs.existsSync(smokeDb) && isPlaintextSqliteFile(smokeDb)) {
+      openPlaintextVault(smokeDb);
+    }
+  }
 
   buildMenu();
   registerIpcHandlers();
@@ -800,6 +1095,8 @@ app.whenReady().then(() => {
 
 app.on("before-quit", () => {
   closeAllViewerWindows();
+  closeVault();
+  cleanupEphemeralImaging();
   if (apiServer) {
     apiServer.close();
     apiServer = null;

@@ -2,21 +2,159 @@ import { spawn } from "node:child_process";
 import fs from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import path from "node:path";
-import { analyzeDocumentWithAi, type DocumentAiExtractOptions } from "./aiExtractor.js";
+import {
+  analyzeDocumentWithAi,
+  loadVaultExtractorConfig,
+  type DocumentAiExtractOptions,
+} from "./aiExtractor.js";
+import {
+  extractArchiveForDocument,
+  getCachedArchiveManifest,
+  hasCompanionImagingForDoc,
+  resolveArchiveFilePath,
+} from "./archiveExtractor.js";
 import {
   askHealthAnalyst,
   deleteChatSession,
   getChatMessages,
   listChatSessions,
   listOllamaModels,
+  listOpenAiModels,
   previewMaskedPrompt,
   testAiConnection,
   type AiAskRequest,
 } from "./aiService.js";
-import { readAiSettingsPublic, saveAiSettings, type AiSettings } from "./aiSettings.js";
-import { getDbPath, withDb, withWriteDb } from "./db.js";
+import { getDataDir, readAiSettingsPublic, saveAiSettings, type AiSettings } from "./aiSettings.js";
+import {
+  closeVault,
+  compactVault,
+  createEncryptedVault,
+  DEFAULT_ENCRYPTED_VAULT_PATH,
+  DEFAULT_LEGACY_DB_PATH,
+  getDbPath,
+  getDropboxWarning,
+  InvalidPassphraseError,
+  isPlaintextSqliteFile,
+  isVaultEncrypted,
+  isVaultOpen,
+  openEncryptedVault,
+  openPlaintextVault,
+  readLockFile,
+  rekeyVault,
+  VaultLockedByOtherProcessError,
+  VaultLockedError,
+  verifyCurrentPassphrase,
+  withDb,
+  withWriteDb,
+} from "./db.js";
+import { classifyHealthDocument, isGenericDocumentTitle } from "./documentClassifier.js";
+import {
+  buildFtsPrefixExpr,
+  fuzzySearchDocuments,
+  tokenizeQuery,
+  type SearchableDocRow,
+} from "./fuzzySearch.js";
 import { importPdfBuffer, MAX_PDF_BYTES, type ImportTarget } from "./importPdf.js";
+import { importFileIntoEncryptedVault } from "./importVault.js";
+import {
+  canRememberPassphrase,
+  forgetSavedPassphrase,
+  getSavedPassphrase,
+  hasSavedPassphrase,
+  savePassphrase,
+} from "./passphraseStore.js";
 import { isValidPdfJsAssetKind, readPdfJsAsset } from "./pdfjsAssets.js";
+import { createEncryptedBackup, verifyVaultIntegrity } from "./vaultExport.js";
+import { migratePlaintextToEncrypted } from "./vaultMigration.js";
+import { auditLooseFiles } from "./looseFilesCleanup.js";
+
+interface VaultLocalConfig {
+  secondaryBackupDir?: string | null;
+}
+
+interface VaultHooks {
+  onVaultOpened?: (dbPath: string, encrypted: boolean) => void;
+  onVaultLocked?: () => void;
+}
+
+let vaultHooks: VaultHooks = {};
+
+export function configureVaultHooks(hooks: VaultHooks): void {
+  vaultHooks = { ...vaultHooks, ...hooks };
+}
+
+function vaultLocalConfigPath(): string {
+  return path.join(getDataDir(), "vault-config.json");
+}
+
+function readVaultLocalConfig(): VaultLocalConfig {
+  try {
+    const file = vaultLocalConfigPath();
+    if (!fs.existsSync(file)) return {};
+    return JSON.parse(fs.readFileSync(file, "utf8")) as VaultLocalConfig;
+  } catch {
+    return {};
+  }
+}
+
+export function getSecondaryBackupDir(): string | null {
+  return readVaultLocalConfig().secondaryBackupDir ?? null;
+}
+
+function saveVaultLocalConfig(patch: Partial<VaultLocalConfig>): VaultLocalConfig {
+  const next = { ...readVaultLocalConfig(), ...patch };
+  const file = vaultLocalConfigPath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(next, null, 2), "utf8");
+  return next;
+}
+
+function buildLockStatus() {
+  const dbPath = getDbPath();
+  const open = isVaultOpen();
+  const encrypted = isVaultEncrypted();
+  const cfg = readVaultLocalConfig();
+  return {
+    locked: !open,
+    encrypted,
+    dbPath,
+    defaultVaultPath: DEFAULT_ENCRYPTED_VAULT_PATH,
+    legacyPlaintextPath: fs.existsSync(DEFAULT_LEGACY_DB_PATH) && isPlaintextSqliteFile(DEFAULT_LEGACY_DB_PATH)
+      ? DEFAULT_LEGACY_DB_PATH
+      : null,
+    canRememberPassphrase: canRememberPassphrase(),
+    hasSavedPassphrase: hasSavedPassphrase(dbPath),
+    dropboxWarning: getDropboxWarning(),
+    secondaryBackupDir: cfg.secondaryBackupDir ?? null,
+  };
+}
+
+function errorStatusCode(err: unknown): number {
+  if (err instanceof VaultLockedError) return 423;
+  if (err instanceof InvalidPassphraseError) return 401;
+  if (err instanceof VaultLockedByOtherProcessError) return 409;
+  if (
+    err &&
+    typeof err === "object" &&
+    "statusCode" in err &&
+    typeof (err as { statusCode?: unknown }).statusCode === "number"
+  ) {
+    return (err as { statusCode: number }).statusCode;
+  }
+  return 500;
+}
+
+const VAULT_UNLOCKED_EXEMPT_PATHS = new Set([
+  "/api/vault/lock-status",
+  "/api/vault/check-path",
+  "/api/vault/open",
+  "/api/vault/open-saved",
+  "/api/vault/open-plaintext",
+  "/api/vault/create",
+  "/api/vault/migrate",
+  "/api/vault/lock",
+  "/api/vault/forget-passphrase",
+]);
 
 interface SyncState {
   running: boolean;
@@ -94,11 +232,6 @@ function readJsonBody(req: IncomingMessage, maxBytes = 2 * 1024 * 1024): Promise
       }
     });
   });
-}
-
-function formatBackupTimestamp(d: Date): string {
-  const p = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
 }
 
 function getVaultMeta(): { dbSizeBytes: number; journalMode: string | null } {
@@ -201,6 +334,8 @@ function mimeForExt(ext: string): string {
     case ".jpg":
     case ".jpeg":
       return "image/jpeg";
+    case ".webp":
+      return "image/webp";
     default:
       return "application/octet-stream";
   }
@@ -209,6 +344,258 @@ function mimeForExt(ext: string): string {
 export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url: URL): boolean {
   const pathname = url.pathname;
   if (!pathname.startsWith("/api/")) return false;
+
+  // --- Vault lock / unlock / encryption / migration endpoints ---
+  if (pathname === "/api/vault/lock-status" && req.method === "GET") {
+    sendJson(res, 200, buildLockStatus());
+    return true;
+  }
+
+  if (pathname === "/api/vault/check-path" && req.method === "GET") {
+    const targetPath = (url.searchParams.get("path") || "").trim();
+    if (!targetPath) {
+      sendJson(res, 400, { error: "Missing path parameter." });
+      return true;
+    }
+    const resolved = path.resolve(targetPath);
+    const exists = fs.existsSync(resolved);
+    const fileSizeBytes = exists ? fs.statSync(resolved).size : 0;
+    const isPlaintext = exists && fileSizeBytes > 0 ? isPlaintextSqliteFile(resolved) : false;
+    sendJson(res, 200, {
+      path: resolved,
+      exists,
+      fileSizeBytes,
+      isPlaintext,
+      lockInfo: exists ? readLockFile(resolved) : null,
+      hasSavedPassphrase: hasSavedPassphrase(resolved),
+      canRememberPassphrase: canRememberPassphrase(),
+    });
+    return true;
+  }
+
+  if (pathname === "/api/vault/open" && req.method === "POST") {
+    void readJsonBody(req)
+      .then((body) => {
+        const dbPath = path.resolve(String(body.dbPath || getDbPath()).trim());
+        const passphrase = String(body.passphrase || "");
+        const forceUnlock = Boolean(body.forceUnlock);
+        openEncryptedVault(dbPath, passphrase, { forceUnlock });
+        if (body.rememberPassphrase === true && canRememberPassphrase()) {
+          savePassphrase(dbPath, passphrase);
+        } else if (body.rememberPassphrase === false) {
+          forgetSavedPassphrase(dbPath);
+        }
+        vaultHooks.onVaultOpened?.(dbPath, true);
+        sendJson(res, 200, buildLockStatus());
+      })
+      .catch((err: unknown) => {
+        const lockInfo = err instanceof VaultLockedByOtherProcessError ? err.lockInfo : undefined;
+        sendJson(res, errorStatusCode(err), {
+          error: err instanceof Error ? err.message : String(err),
+          ...(lockInfo ? { lockInfo } : {}),
+        });
+      });
+    return true;
+  }
+
+  if (pathname === "/api/vault/open-saved" && req.method === "POST") {
+    void readJsonBody(req)
+      .then((body) => {
+        const dbPath = path.resolve(String(body.dbPath || getDbPath()).trim());
+        const saved = getSavedPassphrase(dbPath);
+        if (!saved) {
+          sendJson(res, 404, { error: "No saved passphrase found for this vault on this PC." });
+          return;
+        }
+        openEncryptedVault(dbPath, saved, { forceUnlock: Boolean(body.forceUnlock) });
+        vaultHooks.onVaultOpened?.(dbPath, true);
+        sendJson(res, 200, buildLockStatus());
+      })
+      .catch((err: unknown) => {
+        const lockInfo = err instanceof VaultLockedByOtherProcessError ? err.lockInfo : undefined;
+        sendJson(res, errorStatusCode(err), {
+          error: err instanceof Error ? err.message : String(err),
+          ...(lockInfo ? { lockInfo } : {}),
+        });
+      });
+    return true;
+  }
+
+  if (pathname === "/api/vault/open-plaintext" && req.method === "POST") {
+    void readJsonBody(req)
+      .then((body) => {
+        const dbPath = path.resolve(String(body.dbPath || DEFAULT_LEGACY_DB_PATH).trim());
+        openPlaintextVault(dbPath);
+        vaultHooks.onVaultOpened?.(dbPath, false);
+        sendJson(res, 200, buildLockStatus());
+      })
+      .catch((err: unknown) => {
+        sendJson(res, errorStatusCode(err), {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    return true;
+  }
+
+  if (pathname === "/api/vault/create" && req.method === "POST") {
+    void readJsonBody(req)
+      .then((body) => {
+        const dbPath = path.resolve(String(body.dbPath || DEFAULT_ENCRYPTED_VAULT_PATH).trim());
+        const passphrase = String(body.passphrase || "");
+        createEncryptedVault(dbPath, passphrase);
+        if (body.rememberPassphrase === true && canRememberPassphrase()) {
+          savePassphrase(dbPath, passphrase);
+        }
+        vaultHooks.onVaultOpened?.(dbPath, true);
+        sendJson(res, 200, buildLockStatus());
+      })
+      .catch((err: unknown) => {
+        sendJson(res, errorStatusCode(err), {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    return true;
+  }
+
+  if (pathname === "/api/vault/migrate" && req.method === "POST") {
+    void readJsonBody(req)
+      .then(async (body) => {
+        const sourceDbPath = path.resolve(String(body.sourceDbPath || DEFAULT_LEGACY_DB_PATH).trim());
+        const targetDbPath = path.resolve(
+          String(body.targetDbPath || DEFAULT_ENCRYPTED_VAULT_PATH).trim()
+        );
+        const passphrase = String(body.passphrase || "");
+        const result = await migratePlaintextToEncrypted({
+          sourceDbPath,
+          targetDbPath,
+          passphrase,
+        });
+        if (body.rememberPassphrase === true && canRememberPassphrase()) {
+          savePassphrase(targetDbPath, passphrase);
+        }
+        vaultHooks.onVaultOpened?.(targetDbPath, true);
+        sendJson(res, 200, { ...result, lockStatus: buildLockStatus() });
+      })
+      .catch((err: unknown) => {
+        sendJson(res, errorStatusCode(err), {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    return true;
+  }
+
+  if (pathname === "/api/vault/lock" && req.method === "POST") {
+    closeVault();
+    vaultHooks.onVaultLocked?.();
+    sendJson(res, 200, { ok: true, ...buildLockStatus() });
+    return true;
+  }
+
+  if (pathname === "/api/vault/forget-passphrase" && req.method === "POST") {
+    void readJsonBody(req)
+      .then((body) => {
+        const dbPath = path.resolve(String(body.dbPath || getDbPath()).trim());
+        forgetSavedPassphrase(dbPath);
+        sendJson(res, 200, { ok: true, ...buildLockStatus() });
+      })
+      .catch((err: unknown) => {
+        sendJson(res, errorStatusCode(err), {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    return true;
+  }
+
+  // Require unlocked vault for all remaining API routes (unless targeting a plaintext DB in tests)
+  if (
+    !VAULT_UNLOCKED_EXEMPT_PATHS.has(pathname) &&
+    !pathname.startsWith("/api/pdfjs/") &&
+    !isVaultOpen() &&
+    !isPlaintextSqliteFile(getDbPath())
+  ) {
+    sendJson(res, 423, { error: "Vault is locked. Unlock the vault to continue.", locked: true });
+    return true;
+  }
+
+  if (pathname === "/api/vault/rekey" && req.method === "POST") {
+    void readJsonBody(req)
+      .then((body) => {
+        const currentPassphrase = String(body.currentPassphrase || "");
+        const newPassphrase = String(body.newPassphrase || "");
+        if (!verifyCurrentPassphrase(currentPassphrase)) {
+          sendJson(res, 401, { error: "Current passphrase is incorrect." });
+          return;
+        }
+        rekeyVault(newPassphrase);
+        const dbPath = getDbPath();
+        if (body.rememberPassphrase === true && canRememberPassphrase()) {
+          savePassphrase(dbPath, newPassphrase);
+        } else if (body.rememberPassphrase === false || hasSavedPassphrase(dbPath)) {
+          forgetSavedPassphrase(dbPath);
+        }
+        sendJson(res, 200, { ok: true, ...buildLockStatus() });
+      })
+      .catch((err: unknown) => {
+        sendJson(res, errorStatusCode(err), {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    return true;
+  }
+
+  if (pathname === "/api/vault/compact" && req.method === "POST") {
+    void (async () => {
+      try {
+        const cfg = readVaultLocalConfig();
+        const backup = await createEncryptedBackup(cfg.secondaryBackupDir);
+        const resCompact = compactVault();
+        sendJson(res, 200, { ok: true, backup, ...resCompact });
+      } catch (err) {
+        sendJson(res, errorStatusCode(err), {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
+    })();
+    return true;
+  }
+
+  if (pathname === "/api/vault/verify" && req.method === "POST") {
+    try {
+      sendJson(res, 200, verifyVaultIntegrity());
+    } catch (err) {
+      sendJson(res, errorStatusCode(err), {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return true;
+  }
+
+  if (pathname === "/api/vault/loose-files-audit" && req.method === "GET") {
+    try {
+      sendJson(res, 200, auditLooseFiles(readVaultLocalConfig().secondaryBackupDir));
+    } catch (err) {
+      sendJson(res, errorStatusCode(err), {
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return true;
+  }
+
+  if (pathname === "/api/vault/backup-settings" && req.method === "PUT") {
+    void readJsonBody(req)
+      .then((body) => {
+        const raw = body.secondaryBackupDir;
+        const dir = typeof raw === "string" && raw.trim() ? raw.trim() : null;
+        const updated = saveVaultLocalConfig({ secondaryBackupDir: dir });
+        sendJson(res, 200, { ok: true, secondaryBackupDir: updated.secondaryBackupDir ?? null });
+      })
+      .catch((err: unknown) => {
+        sendJson(res, errorStatusCode(err), {
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+    return true;
+  }
 
   if (pathname === "/api/sync" && req.method === "POST") {
     if (syncState.running) {
@@ -263,6 +650,52 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
     return true;
   }
 
+  if (pathname === "/api/import/vault" && req.method === "POST") {
+    const filename = url.searchParams.get("filename") || "document.pdf";
+    const maxBytes = 350 * 1024 * 1024;
+    const chunks: Buffer[] = [];
+    let totalBytes = 0;
+    let tooLarge = false;
+
+    req.on("data", (chunk: Buffer) => {
+      if (tooLarge) return;
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        tooLarge = true;
+        chunks.length = 0;
+        if (!res.writableEnded) {
+          sendJson(res, 413, { ok: false, error: "File exceeds 350 MB limit." });
+        }
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on("error", () => {
+      if (!res.writableEnded) sendJson(res, 500, { ok: false, error: "Upload stream failed" });
+    });
+
+    req.on("end", () => {
+      if (tooLarge || res.writableEnded) return;
+      void importFileIntoEncryptedVault(filename, Buffer.concat(chunks))
+        .then((result) => {
+          sendJson(res, result.status === "error" ? 400 : 200, {
+            ok: result.status !== "error",
+            ...result,
+          });
+        })
+        .catch((err: unknown) => {
+          sendJson(res, 500, {
+            ok: false,
+            status: "error",
+            filename,
+            error: err instanceof Error ? err.message : String(err),
+          });
+        });
+    });
+    return true;
+  }
+
   if (pathname === "/api/import/pdf" && req.method === "POST") {
     if (syncState.running) {
       sendJson(res, 409, {
@@ -300,8 +733,27 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
 
     req.on("end", () => {
       if (tooLarge || res.writableEnded) return;
+      const buf = Buffer.concat(chunks);
+      if (isVaultEncrypted()) {
+        void importFileIntoEncryptedVault(filename, buf)
+          .then((result) => {
+            sendJson(res, result.status === "error" ? 400 : 200, {
+              ok: result.status !== "error",
+              ...result,
+            });
+          })
+          .catch((err: unknown) => {
+            sendJson(res, 500, {
+              ok: false,
+              status: "error",
+              filename,
+              error: err instanceof Error ? err.message : String(err),
+            });
+          });
+        return;
+      }
       try {
-        const result = importPdfBuffer(filename, Buffer.concat(chunks), target);
+        const result = importPdfBuffer(filename, buf, target);
         sendJson(res, result.status === "error" ? 400 : 200, {
           ok: result.status !== "error",
           ...result,
@@ -316,6 +768,30 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
       }
     });
 
+    return true;
+  }
+
+  const docArchiveExtractMatch = /^\/api\/documents\/(\d+)\/archive\/extract$/.exec(pathname);
+  if (docArchiveExtractMatch && req.method === "POST") {
+    const id = Number(docArchiveExtractMatch[1]);
+    void readJsonBody(req)
+      .then(async (body) => {
+        const manifest = await extractArchiveForDocument(id, {
+          force: Boolean(body.force),
+          allowDbUpdate: !syncState.running,
+        });
+        sendJson(res, 200, manifest);
+      })
+      .catch((err: unknown) => {
+        const status =
+          err &&
+          typeof err === "object" &&
+          "statusCode" in err &&
+          typeof (err as { statusCode?: unknown }).statusCode === "number"
+            ? (err as { statusCode: number }).statusCode
+            : 500;
+        sendJson(res, status, { error: err instanceof Error ? err.message : String(err) });
+      });
     return true;
   }
 
@@ -364,19 +840,95 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
             : 0;
 
         const updated = withWriteDb((db) => {
-          const existing = db.prepare("SELECT id FROM documents WHERE id = ?").get(id) as { id: number } | undefined;
+          const existing = db
+            .prepare(
+              `SELECT id, filename, file_ext, title, category, doc_type, doc_date,
+                      date_source, provider, facility, summary
+               FROM documents WHERE id = ?`
+            )
+            .get(id) as
+            | {
+                id: number;
+                filename: string;
+                file_ext: string;
+                title: string | null;
+                category: string;
+                doc_type: string;
+                doc_date: string | null;
+                date_source: string | null;
+                provider: string | null;
+                facility: string | null;
+                summary: string | null;
+              }
+            | undefined;
           if (!existing) return null;
 
           if (trimmed.length > 0) {
+            const { dobExcludeDates } = loadVaultExtractorConfig();
+            const cls = classifyHealthDocument(existing.filename, existing.file_ext, trimmed, {
+              dobExcludeDates,
+            });
+            const nextDocType =
+              (!existing.doc_type || existing.doc_type === "other") && cls.docType !== "other"
+                ? cls.docType
+                : existing.doc_type;
+            const nextCategory =
+              nextDocType !== existing.doc_type ? cls.category : existing.category;
+            const nextProvider =
+              existing.provider && existing.provider.trim() ? existing.provider : cls.provider;
+            const nextFacility =
+              existing.facility && existing.facility.trim() ? existing.facility : cls.facility;
+            const canUpgradeDate =
+              !existing.doc_date ||
+              !existing.date_source ||
+              ["auto", "file_mtime", "mtime", "filename_year"].includes(existing.date_source);
+            const nextDate =
+              canUpgradeDate && cls.docDate && cls.dateSource !== "auto"
+                ? cls.docDate
+                : existing.doc_date;
+            const nextDateSource =
+              canUpgradeDate && cls.docDate && cls.dateSource !== "auto"
+                ? cls.dateSource
+                : existing.date_source;
+            const nextTitle = isGenericDocumentTitle(existing.title, existing.filename)
+              ? cls.suggestedTitle
+              : existing.title;
+            const nextSummary =
+              !existing.summary || existing.summary.startsWith("Imported ")
+                ? cls.summary
+                : existing.summary;
+
             db.prepare(
               `UPDATE documents
                SET extracted_text = ?,
                    ocr_char_count = ?,
                    needs_vision_ocr = 0,
                    extraction_status = 'local_ocr',
-                   page_count = CASE WHEN page_count = 0 AND ? > 0 THEN ? ELSE page_count END
+                   page_count = CASE WHEN page_count = 0 AND ? > 0 THEN ? ELSE page_count END,
+                   title = ?,
+                   category = ?,
+                   doc_type = ?,
+                   doc_date = ?,
+                   date_source = ?,
+                   provider = ?,
+                   facility = ?,
+                   summary = ?
                WHERE id = ?`
-            ).run(trimmed, trimmed.length, pageCount, pageCount, id);
+            ).run(
+              trimmed,
+              trimmed.length,
+              pageCount,
+              pageCount,
+              nextTitle,
+              nextCategory,
+              nextDocType,
+              nextDate,
+              nextDateSource,
+              nextProvider,
+              nextFacility,
+              nextSummary,
+              id
+            );
           } else {
             db.prepare(
               `UPDATE documents
@@ -389,7 +941,9 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
 
           return db
             .prepare(
-              "SELECT id, ocr_char_count, extraction_status, needs_vision_ocr, page_count FROM documents WHERE id = ?"
+              `SELECT id, ocr_char_count, extraction_status, needs_vision_ocr, page_count,
+                      title, category, doc_type, doc_date, provider, facility
+               FROM documents WHERE id = ?`
             )
             .get(id) as {
             id: number;
@@ -397,6 +951,12 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
             extraction_status: string;
             needs_vision_ocr: number;
             page_count: number;
+            title: string | null;
+            category: string;
+            doc_type: string;
+            doc_date: string | null;
+            provider: string | null;
+            facility: string | null;
           };
         });
 
@@ -511,35 +1071,14 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
       sendJson(res, 409, { error: "Sync is currently running. Please wait for it to finish before backing up." });
       return true;
     }
-    try {
-      const dbPath = getDbPath();
-      if (!fs.existsSync(dbPath)) {
-        sendJson(res, 404, { error: `Database file not found at ${dbPath}` });
-        return true;
-      }
-      const backupsDir = path.join(path.dirname(dbPath), "backups");
-      fs.mkdirSync(backupsDir, { recursive: true });
-      const ts = formatBackupTimestamp(new Date());
-      let filename = `health-${ts}.db`;
-      let dest = path.join(backupsDir, filename);
-      let suffix = 2;
-      while (fs.existsSync(dest)) {
-        filename = `health-${ts}-${suffix}.db`;
-        dest = path.join(backupsDir, filename);
-        suffix += 1;
-      }
-      fs.copyFileSync(dbPath, dest);
-      const st = fs.statSync(dest);
-      sendJson(res, 200, {
-        ok: true,
-        filename,
-        path: dest,
-        sizeBytes: st.size,
-        createdAt: st.mtime.toISOString(),
+    const cfg = readVaultLocalConfig();
+    void createEncryptedBackup(cfg.secondaryBackupDir)
+      .then((backup) => sendJson(res, 200, { ok: true, ...backup }))
+      .catch((err: unknown) => {
+        sendJson(res, errorStatusCode(err), {
+          error: err instanceof Error ? err.message : String(err),
+        });
       });
-    } catch (err) {
-      sendJson(res, 500, { error: err instanceof Error ? err.message : String(err) });
-    }
     return true;
   }
 
@@ -639,6 +1178,17 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
       .then((models) => sendJson(res, 200, { models }))
       .catch((err: unknown) => {
         sendJson(res, 502, { error: err instanceof Error ? err.message : String(err) });
+      });
+    return true;
+  }
+
+  if (pathname === "/api/ai/openai-models") {
+    void listOpenAiModels()
+      .then((models) => sendJson(res, 200, { models }))
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        const status = /No OpenAI API key/i.test(msg) ? 400 : 502;
+        sendJson(res, status, { error: msg });
       });
     return true;
   }
@@ -1201,26 +1751,51 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
         }
         const extraWhere = clauses.length > 0 ? " AND " + clauses.join(" AND ") : "";
 
-        let rows: Array<Record<string, unknown>>;
+        let rows: Array<Record<string, unknown>> = [];
         if (q) {
-          const tokens = q.match(/[A-Za-z0-9_.-]+/g) || [];
+          const tokens = tokenizeQuery(q);
           if (tokens.length > 0) {
-            const ftsExpr = tokens.map((t) => `"${t}"`).join(" ");
-            rows = db
-              .prepare(
-                `SELECT d.id, d.doc_date, d.category, d.doc_type, d.provider, d.facility,
-                        d.title, d.filename, d.file_ext, d.page_count, d.ocr_char_count,
-                        d.needs_vision_ocr, d.extraction_status, d.summary,
-                        snippet(documents_fts, 6, '[[', ']]', '...', 24) AS match_snippet
-                 FROM documents_fts
-                 JOIN documents d ON d.id = documents_fts.rowid
-                 WHERE documents_fts MATCH ? ${extraWhere}
-                 ORDER BY bm25(documents_fts), COALESCE(d.doc_date, '0000') DESC
-                 LIMIT ?`
-              )
-              .all(ftsExpr, ...params, limit) as Array<Record<string, unknown>>;
-          } else {
-            rows = [];
+            const ftsExpr = buildFtsPrefixExpr(tokens);
+            try {
+              rows = db
+                .prepare(
+                  `SELECT d.id, d.doc_date, d.category, d.doc_type, d.provider, d.facility,
+                          d.title, d.filename, d.file_ext, d.page_count, d.ocr_char_count,
+                          d.needs_vision_ocr, d.extraction_status, d.summary,
+                          snippet(documents_fts, 6, '[[', ']]', '...', 24) AS match_snippet
+                   FROM documents_fts
+                   JOIN documents d ON d.id = documents_fts.rowid
+                   WHERE documents_fts MATCH ? ${extraWhere}
+                   ORDER BY bm25(documents_fts), COALESCE(d.doc_date, '0000') DESC
+                   LIMIT ?`
+                )
+                .all(ftsExpr, ...params, limit) as Array<Record<string, unknown>>;
+            } catch {
+              rows = [];
+            }
+
+            if (rows.length < limit) {
+              const excludeIds = new Set<number>(rows.map((r) => Number(r.id)));
+              const candidates = db
+                .prepare(
+                  `SELECT d.id, d.doc_date, d.category, d.doc_type, d.provider, d.facility,
+                          d.title, d.filename, d.file_ext, d.page_count, d.ocr_char_count,
+                          d.needs_vision_ocr, d.extraction_status, d.summary, d.extracted_text
+                   FROM documents d
+                   WHERE 1=1 ${extraWhere}`
+                )
+                .all(...params) as SearchableDocRow[];
+              const fuzzyMatches = fuzzySearchDocuments(
+                candidates,
+                q,
+                excludeIds,
+                limit - rows.length
+              );
+              for (const fm of fuzzyMatches) {
+                const { _score: _ignored, ...clean } = fm;
+                rows.push(clean as unknown as Record<string, unknown>);
+              }
+            }
           }
         } else {
           rows = db
@@ -1251,16 +1826,83 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
       return true;
     }
 
+    const docArchiveManifestMatch = /^\/api\/documents\/(\d+)\/archive\/manifest$/.exec(pathname);
+    if (docArchiveManifestMatch) {
+      const id = Number(docArchiveManifestMatch[1]);
+      const manifest = getCachedArchiveManifest(id);
+      if (manifest) {
+        sendJson(res, 200, { extracted: true, manifest });
+      } else {
+        sendJson(res, 200, { extracted: false });
+      }
+      return true;
+    }
+
+    const docArchiveFileMatch = /^\/api\/documents\/(\d+)\/archive\/file$/.exec(pathname);
+    if (docArchiveFileMatch) {
+      const id = Number(docArchiveFileMatch[1]);
+      const rel = url.searchParams.get("path") || "";
+      const resolved = resolveArchiveFilePath(id, rel);
+      const stat = fs.statSync(resolved.fullPath);
+      res.writeHead(200, {
+        "Content-Type": resolved.mimeType,
+        "Content-Length": stat.size,
+        "Content-Disposition": buildContentDisposition(resolved.filename),
+        "Cache-Control": "private, max-age=86400",
+      });
+      if (req.method === "HEAD") {
+        res.end();
+      } else {
+        fs.createReadStream(resolved.fullPath).pipe(res);
+      }
+      return true;
+    }
+
     const docFileMatch = /^\/api\/documents\/(\d+)\/file$/.exec(pathname);
     if (docFileMatch) {
       const id = Number(docFileMatch[1]);
-      const doc = withDb(
-        (db) =>
-          db
-            .prepare("SELECT filename, file_ext, source_path FROM documents WHERE id = ?")
-            .get(id) as { filename: string; file_ext: string; source_path: string } | undefined
-      );
-      if (!doc || !doc.source_path || !fs.existsSync(doc.source_path)) {
+      const result = withDb((db) => {
+        const doc = db
+          .prepare("SELECT filename, file_ext, source_path FROM documents WHERE id = ?")
+          .get(id) as { filename: string; file_ext: string; source_path: string } | undefined;
+        if (!doc) return null;
+        const hasBlobs = Boolean(
+          (
+            db
+              .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'document_blobs'")
+              .get() as { name?: string } | undefined
+          )?.name
+        );
+        let blob: Buffer | null = null;
+        if (hasBlobs) {
+          const b = db
+            .prepare("SELECT content FROM document_blobs WHERE document_id = ?")
+            .get(id) as { content: Buffer } | undefined;
+          if (b?.content) {
+            blob = Buffer.isBuffer(b.content) ? b.content : Buffer.from(b.content);
+          }
+        }
+        return { doc, blob };
+      });
+      if (!result) {
+        sendJson(res, 404, { error: "Document not found" });
+        return true;
+      }
+      const { doc, blob } = result;
+      const mime = mimeForExt(doc.file_ext || path.extname(doc.source_path || doc.filename));
+      if (blob) {
+        res.writeHead(200, {
+          "Content-Type": mime,
+          "Content-Length": blob.length,
+          "Content-Disposition": buildContentDisposition(doc.filename),
+          "Cache-Control": "private, no-store",
+          "Accept-Ranges": "none",
+        });
+        if (req.method === "HEAD") res.end();
+        else res.end(blob);
+        return true;
+      }
+      if (!doc.source_path || !fs.existsSync(doc.source_path)) {
         sendJson(res, 404, { error: "Source file not found" });
         return true;
       }
@@ -1269,7 +1911,6 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
         sendJson(res, 404, { error: "Not a file" });
         return true;
       }
-      const mime = mimeForExt(doc.file_ext || path.extname(doc.source_path));
       res.writeHead(200, {
         "Content-Type": mime,
         "Content-Length": stat.size,
@@ -1309,7 +1950,13 @@ export function handleApiRequest(req: IncomingMessage, res: ServerResponse, url:
         sendJson(res, 404, { error: "Document not found" });
         return true;
       }
-      sendJson(res, 200, data);
+      const docRecord = data.doc as { id: number; file_ext?: string; source_path?: string };
+      const hasCompanionImaging = hasCompanionImagingForDoc(
+        docRecord.id,
+        docRecord.file_ext,
+        docRecord.source_path
+      );
+      sendJson(res, 200, { ...data, hasCompanionImaging });
       return true;
     }
 

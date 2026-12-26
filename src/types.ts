@@ -10,6 +10,7 @@ export interface AiSettingsPublic {
   hasOpenaiKey: boolean;
   openaiKeyPreview: string;
   openaiModel: string;
+  openaiExtractModel?: string;
   hasAnthropicKey: boolean;
   anthropicKeyPreview: string;
   anthropicModel: string;
@@ -17,7 +18,9 @@ export interface AiSettingsPublic {
   ollamaModel: string;
   piiMaskingEnabled: boolean;
   piiStrictMode: boolean;
+  protectedNames?: string[];
   keysEncryptedWithOs: boolean;
+  keysStoredInVault?: boolean;
 }
 
 export interface AiSettingsPatch {
@@ -26,12 +29,14 @@ export interface AiSettingsPatch {
   geminiModel?: string;
   openaiApiKey?: string;
   openaiModel?: string;
+  openaiExtractModel?: string;
   anthropicApiKey?: string;
   anthropicModel?: string;
   ollamaBaseUrl?: string;
   ollamaModel?: string;
   piiMaskingEnabled?: boolean;
   piiStrictMode?: boolean;
+  protectedNames?: string[];
 }
 
 export interface OllamaModelInfo {
@@ -99,6 +104,45 @@ export interface DocumentAiExtractResult {
   medsAdded: number;
   immsAdded: number;
   savedExtractionPath: string | null;
+}
+
+export type ArchiveEntryKind = "image" | "dicom" | "pdf" | "report";
+
+export interface ArchiveItem {
+  relPath: string;
+  name: string;
+  series: string;
+  kind: ArchiveEntryKind;
+  sizeBytes: number;
+  mimeType: string;
+}
+
+export interface ArchiveReport {
+  relPath: string;
+  name: string;
+  text: string;
+}
+
+export interface ArchiveManifest {
+  docId: number;
+  filename: string;
+  sha256: string | null;
+  sourceKind?: "archive" | "folder";
+  extractedDir: string;
+  extractedAt: string;
+  items: ArchiveItem[];
+  reports: ArchiveReport[];
+  counts: {
+    images: number;
+    dicoms: number;
+    pdfs: number;
+    reports: number;
+  };
+}
+
+export interface ArchiveManifestResponse {
+  extracted: boolean;
+  manifest?: ArchiveManifest;
 }
 
 export interface LatestVitalSample {
@@ -332,6 +376,7 @@ export interface DocumentDetailResponse {
     title: string;
     findings: string | null;
   }>;
+  hasCompanionImaging?: boolean;
 }
 
 export interface TimelineResponse {
@@ -431,4 +476,116 @@ export interface DoctorPrepResponse {
     vaccine_name: string;
     admin_date: string | null;
   }>;
+}
+
+export interface LockInfo {
+  hostname: string;
+  pid: number;
+  openedAt: string;
+}
+
+export interface VaultLockStatus {
+  locked: boolean;
+  encrypted: boolean;
+  dbPath: string;
+  defaultVaultPath: string;
+  legacyPlaintextPath: string | null;
+  canRememberPassphrase: boolean;
+  hasSavedPassphrase: boolean;
+  dropboxWarning: string | null;
+  secondaryBackupDir: string | null;
+}
+
+export interface VaultPathCheck {
+  path: string;
+  exists: boolean;
+  fileSizeBytes: number;
+  isPlaintext: boolean;
+  lockInfo: LockInfo | null;
+  hasSavedPassphrase: boolean;
+  canRememberPassphrase: boolean;
+}
+
+export interface VaultMigrationResult {
+  ok: boolean;
+  sourceDbPath: string;
+  targetDbPath: string;
+  sizeBytes: number;
+  totalDocs: number;
+  blobsStored: number;
+  companionBlobsStored: number;
+  blobsVerified: number;
+  missingSourceFiles: Array<{ id: number; filename: string; sourcePath: string }>;
+  hashMismatches: Array<{ id: number; filename: string; expected: string; actual: string }>;
+  rowsCopied: Record<string, number>;
+  lockStatus: VaultLockStatus;
+}
+
+export interface VaultIntegrityResult {
+  ok: boolean;
+  integrityCheck: string;
+  journalMode: string | null;
+  totalDocuments: number;
+  blobsPresent: number;
+  blobsVerified: number;
+  missingBlobs: Array<{ id: number; title: string; filename: string }>;
+  hashMismatches: Array<{ id: number; title: string; filename: string; expected: string; actual: string }>;
+  companionBlobsVerified: number;
+  companionMismatches: Array<{ id: number; filename: string }>;
+}
+
+export interface AppleHealthImportResult {
+  skippedDuplicate: boolean;
+  filename: string;
+  source: "apple_health" | "running_csv";
+  rawVitalsAdded: number;
+  dailyRollupsUpdated: number;
+  workoutsAdded: number;
+  ecgsAdded: number;
+  fhirRowsAdded: number;
+  documentsAdded?: number;
+  eventsUpdated?: number;
+  totalRowsAdded: number;
+}
+
+export interface LooseFilesAudit {
+  readyForCleanup: boolean;
+  isEncrypted: boolean;
+  hasEncryptedBackup: boolean;
+  encryptedBackupCount: number;
+  integrityOk: boolean;
+  verifiedDocs: Array<{
+    docId: number;
+    title: string;
+    filename: string;
+    path: string;
+    sizeBytes: number;
+    sha256: string;
+  }>;
+  verifiedImagingFolders: Array<{
+    docId: number;
+    title: string;
+    path: string;
+    fileCount: number;
+    sizeBytes: number;
+  }>;
+  legacySidecars: Array<{
+    label: string;
+    kind: "file" | "folder";
+    path: string;
+    sizeBytes: number;
+  }>;
+  skippedUnverified: Array<{
+    docId: number;
+    filename: string;
+    path: string;
+    reason: string;
+  }>;
+  totalReclaimableBytes: number;
+}
+
+export interface TrashLooseFilesResult {
+  moved: Array<{ path: string; sizeBytes: number }>;
+  failed: Array<{ path: string; error: string }>;
+  totalBytesFreed: number;
 }

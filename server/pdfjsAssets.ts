@@ -24,6 +24,17 @@ export function isValidPdfJsAssetKind(kind: string): kind is PdfJsAssetKind {
   return Object.prototype.hasOwnProperty.call(KIND_TO_SUBDIR, kind);
 }
 
+export async function getPdfJsAssetDirs(): Promise<{
+  cmapsDir: string;
+  standardFontsDir: string;
+}> {
+  const root = resolvePdfJsRoot();
+  return {
+    cmapsDir: path.join(root, "cmaps"),
+    standardFontsDir: path.join(root, "standard_fonts"),
+  };
+}
+
 export async function readPdfJsAsset(kind: PdfJsAssetKind, filename: string): Promise<Buffer> {
   if (!isValidPdfJsAssetKind(kind)) {
     throw new Error(`Invalid pdfjs asset kind: ${String(kind)}`);

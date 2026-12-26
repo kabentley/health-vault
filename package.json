@@ -10,11 +10,16 @@
     "build:server": "tsc -p tsconfig.server.json",
     "build": "tsc -p tsconfig.json --noEmit && npm run build:client && npm run build:server",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.server.json --noEmit",
-    "test": "vitest run",
+    "test": "node scripts/run-tests.mjs",
+    "rebuild:electron": "electron-rebuild -f -w better-sqlite3-multiple-ciphers",
     "start": "node dist-server/server/index.js",
     "electron": "electron ."
   },
   "dependencies": {
+    "7zip-bin": "^5.2.0",
+    "adm-zip": "^0.6.1",
+    "better-sqlite3-multiple-ciphers": "^12.11.1",
+    "jpeg-lossless-decoder-js": "^2.1.2",
     "lucide-react": "^0.511.0",
     "pdfjs-dist": "^5.3.31",
     "react": "^19.1.0",
@@ -23,6 +28,9 @@
     "tesseract.js": "^6.0.1"
   },
   "devDependencies": {
+    "@electron/rebuild": "^4.2.1",
+    "@types/adm-zip": "^0.5.8",
+    "@types/better-sqlite3": "^9.6.0",
     "@types/node": "^22.15.0",
     "@types/react": "^19.1.2",
     "@types/react-dom": "^19.1.2",

@@ -1,12 +1,19 @@
-import type { DatabaseSync } from "node:sqlite";
+import fs from "node:fs";
+import path from "node:path";
+import type { SqlDbLike } from "./db.js";
 import { readAiSettings, type AiProvider, type AiSettings } from "./aiSettings.js";
-import { withDb, withWriteDb } from "./db.js";
-import { maskPhi } from "./phiMasker.js";
+import { getDbPath, withDb, withWriteDb } from "./db.js";
+import { detectPatientNamesFromText, maskPhi, unmaskPhi } from "./phiMasker.js";
 
 export interface OllamaModelInfo {
   name: string;
   sizeBytes: number;
   parameterSize: string | null;
+}
+
+export interface OpenAiModelInfo {
+  id: string;
+  created: number;
 }
 
 export interface ChatSession {
@@ -104,7 +111,7 @@ const SYSTEM_PROMPT = [
   "Never invent values, dates, diagnoses, or citations that are not present in the context. If data is missing, state that clearly.",
   "When citing documents or lab results linked to a document, use inline citations exactly like [Doc #12] or [Doc #12, p.2] so the UI can turn them into clickable links.",
   "Present multi-date trends and comparisons as clean GitHub-Flavored Markdown tables.",
-  "When masked placeholder tokens such as [SSN-1], [MRN-1], [MEMBER-ID-1], or [DOB-1] appear, keep them verbatim.",
+  "When masked placeholder tokens such as [PATIENT-1], [SURNAME-1], [DOB-1], [SSN-1], [MRN-1], [MEMBER-ID-1], [ACCT-1], [PHONE-1], [EMAIL-1], [ADDR-1], or [ORDER-1] appear, keep them verbatim so HealthVault can restore display names locally.",
   "End clinical summaries with a brief 1-sentence note to verify findings and medical decisions with your physician.",
 ].join("\n");
 
@@ -117,7 +124,10 @@ function stripThinkingBlocks(text: string): string {
   return text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
 }
 
-export function getProviderConfig(settings: AiSettings): {
+export function getProviderConfig(
+  settings: AiSettings,
+  purpose: "chat" | "extract" = "chat"
+): {
   provider: AiProvider;
   apiKey: string;
   model: string;
@@ -135,7 +145,10 @@ export function getProviderConfig(settings: AiSettings): {
       return {
         provider: "openai",
         apiKey: settings.openaiApiKey.trim(),
-        model: settings.openaiModel.trim() || "gpt-4.1-mini",
+        model:
+          purpose === "extract"
+            ? settings.openaiExtractModel.trim() || settings.openaiModel.trim() || "gpt-4.1-mini"
+            : settings.openaiModel.trim() || "gpt-4.1",
       };
     case "anthropic":
       return {
@@ -150,6 +163,65 @@ export function getProviderConfig(settings: AiSettings): {
         apiKey: settings.geminiApiKey.trim(),
         model: settings.geminiModel.trim() || "gemini-2.5-flash",
       };
+  }
+}
+
+export function filterAndSortOpenAiChatModels(
+  raw: Array<{ id?: string; created?: number }>
+): OpenAiModelInfo[] {
+  const allowRe = /^(?:gpt-(?:4|5|6)|o[1-9]|chatgpt-)/i;
+  const denyRe =
+    /(?:audio|realtime|tts|transcribe|search|image|embedding|moderation|instruct|codex|whisper|dall-e|sora|diarize)/i;
+  const datedSuffixRe = /-20\d\d-\d\d-\d\d$/;
+
+  const seen = new Set<string>();
+  const filtered: OpenAiModelInfo[] = [];
+  for (const item of raw) {
+    const id = typeof item.id === "string" ? item.id.trim() : "";
+    if (!id || seen.has(id)) continue;
+    if (!allowRe.test(id) || denyRe.test(id)) continue;
+    seen.add(id);
+    filtered.push({
+      id,
+      created: typeof item.created === "number" ? item.created : 0,
+    });
+  }
+
+  filtered.sort((a, b) => {
+    const aDated = datedSuffixRe.test(a.id) ? 1 : 0;
+    const bDated = datedSuffixRe.test(b.id) ? 1 : 0;
+    if (aDated !== bDated) return aDated - bDated;
+    if (b.created !== a.created) return b.created - a.created;
+    return a.id.localeCompare(b.id);
+  });
+
+  return filtered;
+}
+
+export async function listOpenAiModels(): Promise<OpenAiModelInfo[]> {
+  const settings = readAiSettings();
+  const apiKey = settings.openaiApiKey.trim();
+  if (!apiKey) {
+    throw new Error("No OpenAI API key configured. Save your OpenAI key first.");
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 8000);
+  try {
+    const res = await fetch("https://api.openai.com/v1/models", {
+      method: "GET",
+      headers: { Authorization: `Bearer ${apiKey}` },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => "");
+      throw new Error(`OpenAI API error (${res.status}): ${errText.slice(0, 200)}`);
+    }
+    const data = (await res.json()) as {
+      data?: Array<{ id?: string; created?: number }>;
+    };
+    return filterAndSortOpenAiChatModels(data.data ?? []);
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -217,7 +289,7 @@ export async function callAiProvider(params: AiCompletionParams): Promise<string
   }
 
   if (params.provider === "openai") {
-    const isReasoningModel = /^(?:o\d|gpt-5)/i.test(params.model.trim());
+    const isReasoningModel = /^(?:o\d|gpt-5|gpt-6)/i.test(params.model.trim());
     const body: Record<string, unknown> = {
       model: params.model,
       messages: [
@@ -320,14 +392,14 @@ export async function testAiConnection(): Promise<{ ok: boolean; message: string
 
 // --- Lazy SQLite Chat Persistence ---
 
-function hasTable(db: DatabaseSync, name: string): boolean {
+function hasTable(db: SqlDbLike, name: string): boolean {
   const row = db
     .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?")
     .get(name) as { name?: string } | undefined;
   return Boolean(row?.name);
 }
 
-function ensureChatTables(db: DatabaseSync): void {
+function ensureChatTables(db: SqlDbLike): void {
   db.exec(`
     CREATE TABLE IF NOT EXISTS ai_chat_sessions (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -930,6 +1002,79 @@ function composeUserPrompt(
   return `${historyBlock}## HealthVault Context\n${contextText}\n\n## User Question\n${question.trim()}`;
 }
 
+export function collectVaultPhiContext(settings?: AiSettings): {
+  patientNames: string[];
+  dobDates: string[];
+} {
+  const names = new Set<string>();
+  const dobs = new Set<string>();
+
+  if (settings?.protectedNames) {
+    for (const n of settings.protectedNames) {
+      if (n.trim()) names.add(n.trim());
+    }
+  }
+
+  try {
+    const cfgPath = path.join(path.dirname(getDbPath()), "config.json");
+    if (fs.existsSync(cfgPath)) {
+      const raw = JSON.parse(fs.readFileSync(cfgPath, "utf-8")) as {
+        default_person?: unknown;
+        dob_exclude_dates?: unknown;
+      };
+      if (
+        typeof raw.default_person === "string" &&
+        raw.default_person.trim() &&
+        raw.default_person.trim().toLowerCase() !== "patient"
+      ) {
+        names.add(raw.default_person.trim());
+      }
+      if (Array.isArray(raw.dob_exclude_dates)) {
+        for (const d of raw.dob_exclude_dates) {
+          if (typeof d === "string" && d.trim()) dobs.add(d.trim());
+        }
+      }
+    }
+  } catch {
+    // ignore missing or unreadable config.json
+  }
+
+  try {
+    withDb((db) => {
+      if (!hasTable(db, "documents")) return;
+      const people = db
+        .prepare("SELECT DISTINCT person FROM documents WHERE person IS NOT NULL AND TRIM(person) != ''")
+        .all() as Array<{ person: string }>;
+      for (const p of people) {
+        if (p.person.trim().toLowerCase() !== "patient") {
+          names.add(p.person.trim());
+        }
+      }
+      const recentDocs = db
+        .prepare(
+          `SELECT title, substr(COALESCE(extracted_text, ''), 1, 400) AS head
+           FROM documents
+           WHERE category = 'clinical'
+           ORDER BY COALESCE(doc_date, '') DESC, id DESC
+           LIMIT 15`
+        )
+        .all() as Array<{ title: string | null; head: string | null }>;
+      for (const d of recentDocs) {
+        for (const detected of detectPatientNamesFromText(`${d.title ?? ""}\n${d.head ?? ""}`)) {
+          names.add(detected);
+        }
+      }
+    });
+  } catch {
+    // ignore when DB is closed or unavailable in unit tests
+  }
+
+  return {
+    patientNames: Array.from(names),
+    dobDates: Array.from(dobs),
+  };
+}
+
 export function previewMaskedPrompt(request: AiAskRequest): MaskPreviewResult {
   const settings = readAiSettings();
   const useMask = request.piiMaskingEnabled ?? settings.piiMaskingEnabled;
@@ -952,7 +1097,12 @@ export function previewMaskedPrompt(request: AiAskRequest): MaskPreviewResult {
     };
   }
 
-  const masked = maskPhi(rawPrompt, { strict });
+  const phiCtx = collectVaultPhiContext(settings);
+  const masked = maskPhi(rawPrompt, {
+    strict,
+    patientNames: phiCtx.patientNames,
+    dobDates: phiCtx.dobDates,
+  });
   return {
     contextDocCount: ctx.contextDocCount,
     contextLabCount: ctx.contextLabCount,
@@ -981,8 +1131,13 @@ export async function askHealthAnalyst(request: AiAskRequest): Promise<AiAskResp
 
   const ctx = buildHealthContext(question, request.scope, prior);
   const rawPrompt = composeUserPrompt(question, ctx.contextText, prior);
-  const masked = useMask
-    ? maskPhi(rawPrompt, { strict })
+  const phiCtx = useMask ? collectVaultPhiContext(settings) : null;
+  const masked = useMask && phiCtx
+    ? maskPhi(rawPrompt, {
+        strict,
+        patientNames: phiCtx.patientNames,
+        dobDates: phiCtx.dobDates,
+      })
     : { maskedText: rawPrompt, redactionCount: 0, tokenTypes: {}, map: new Map<string, string>() };
 
   const reply = await callAiProvider({
@@ -990,6 +1145,7 @@ export async function askHealthAnalyst(request: AiAskRequest): Promise<AiAskResp
     systemPrompt: SYSTEM_PROMPT,
     userPrompt: masked.maskedText,
   });
+  const displayReply = useMask ? unmaskPhi(reply, masked.map) : reply;
 
   const modelLabel = `${cfg.provider}:${cfg.model}`;
   const now = new Date().toISOString();
@@ -1030,7 +1186,7 @@ export async function askHealthAnalyst(request: AiAskRequest): Promise<AiAskResp
         `INSERT INTO ai_chat_messages (session_id, role, content, model, pii_redaction_count, created_at)
          VALUES (?, 'assistant', ?, ?, ?, ?)`
       )
-      .run(sessionId, reply, modelLabel, masked.redactionCount, now);
+      .run(sessionId, displayReply, modelLabel, masked.redactionCount, now);
 
     return {
       sessionId,
@@ -1047,7 +1203,7 @@ export async function askHealthAnalyst(request: AiAskRequest): Promise<AiAskResp
         id: Number(assistantInfo.lastInsertRowid),
         sessionId,
         role: "assistant" as const,
-        content: reply,
+        content: displayReply,
         model: modelLabel,
         piiRedactionCount: masked.redactionCount,
         createdAt: now,

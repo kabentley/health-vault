@@ -14,6 +14,7 @@ import {
 import { extractDocumentWithAi, getDocumentDetail, updateDocumentMetadata } from "../api";
 import type { DocumentDetailResponse, DocumentMetadataPatch } from "../types";
 import { isOcrSupportedExt } from "../utils/batchOcr";
+import { ArchiveViewer } from "./ArchiveViewer";
 import { PdfViewer } from "./PdfViewer";
 
 const CATEGORY_OPTIONS = ["clinical", "admin", "prep", "imaging", "other"];
@@ -66,8 +67,21 @@ export const DocumentInspector: React.FC<DocumentInspectorProps> = ({
   const [saveMsg, setSaveMsg] = useState<string | null>(null);
   const [saveErr, setSaveErr] = useState<string | null>(null);
   const [extracting, setExtracting] = useState(false);
+  const [extractElapsed, setExtractElapsed] = useState(0);
   const [extractMsg, setExtractMsg] = useState<string | null>(null);
   const [extractErr, setExtractErr] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!extracting) {
+      setExtractElapsed(0);
+      return;
+    }
+    const started = Date.now();
+    const timer = setInterval(() => {
+      setExtractElapsed(Math.floor((Date.now() - started) / 1000));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [extracting]);
 
   useEffect(() => {
     if (docId === null) {
@@ -95,7 +109,7 @@ export const DocumentInspector: React.FC<DocumentInspectorProps> = ({
         setSummary(res.doc.summary ?? "");
 
         const ext = (res.doc.file_ext || "").toLowerCase();
-        if (ext === ".pdf" || IMAGE_EXTS.has(ext)) {
+        if (ext === ".pdf" || ext === ".7z" || IMAGE_EXTS.has(ext) || Boolean(res.hasCompanionImaging)) {
           setTab("preview");
         } else {
           setTab("transcript");
@@ -136,7 +150,10 @@ export const DocumentInspector: React.FC<DocumentInspectorProps> = ({
   const doc = detail?.doc;
   const ext = (doc?.file_ext || "").toLowerCase();
   const isPdf = ext === ".pdf";
+  const isArchive = ext === ".7z";
+  const hasImaging = isArchive || Boolean(detail?.hasCompanionImaging);
   const isImage = IMAGE_EXTS.has(ext);
+  const isTextDoc = ext === ".txt" || ext === ".md";
   const canOcr = doc ? isOcrSupportedExt(ext) : false;
   const fileUrl = doc ? `/api/documents/${doc.id}/file` : "";
   const isElectron = Boolean(window.healthVault?.isElectron);
@@ -316,8 +333,12 @@ export const DocumentInspector: React.FC<DocumentInspectorProps> = ({
                   <Download size={13} />
                 </a>
               ) : null}
-              {standalone && onClose ? (
-                <button className="btn btn-sm" onClick={onClose} title="Close window">
+              {onClose ? (
+                <button
+                  className="btn btn-sm"
+                  onClick={onClose}
+                  title={standalone ? "Close window" : "Close side panel (Esc)"}
+                >
                   <X size={13} />
                 </button>
               ) : null}
@@ -347,6 +368,25 @@ export const DocumentInspector: React.FC<DocumentInspectorProps> = ({
           </div>
 
           <div className="inspector-body">
+            {extracting ? (
+              <div className="ai-inline-progress">
+                <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+                  <div style={{ display: "flex", alignItems: "center", gap: 7, fontSize: 12, fontWeight: 600, color: "#0f766e" }}>
+                    <Loader2 size={14} className="spin" />
+                    <Sparkles size={14} />
+                    <span>
+                      Running AI Extract — scrubbing PHI/PII and extracting summary, labs, events, meds &amp; vaccines...
+                    </span>
+                  </div>
+                  <span className="mono" style={{ fontSize: 11, color: "#115e59", flexShrink: 0 }}>
+                    {extractElapsed}s
+                  </span>
+                </div>
+                <div className="ai-progress-track" style={{ marginTop: 6 }}>
+                  <div className="ai-progress-indeterminate" />
+                </div>
+              </div>
+            ) : null}
             {extractMsg ? (
               <div
                 className="success-banner"
@@ -380,6 +420,15 @@ export const DocumentInspector: React.FC<DocumentInspectorProps> = ({
                   standalone={standalone}
                   onPageChange={setCurrentPage}
                 />
+              ) : hasImaging ? (
+                <ArchiveViewer
+                  docId={doc.id}
+                  filename={doc.filename}
+                  onReportIndexed={() => {
+                    void getDocumentDetail(doc.id).then(setDetail).catch(() => {});
+                    onUpdated?.(doc.id);
+                  }}
+                />
               ) : isImage ? (
                 <div className="pdf-viewport" style={{ padding: 20 }}>
                   <img
@@ -392,6 +441,38 @@ export const DocumentInspector: React.FC<DocumentInspectorProps> = ({
                       boxShadow: "0 4px 16px rgba(15, 23, 42, 0.14)",
                     }}
                   />
+                </div>
+              ) : isTextDoc ? (
+                <div className="text-report-viewport">
+                  {doc.extracted_text ? (
+                    <div className="text-report-card">
+                      {doc.source_origin === "apple_health_fhir" ? (
+                        <div className="text-report-badge-row">
+                          <span className="badge badge-teal">Apple Health / FHIR Report</span>
+                        </div>
+                      ) : null}
+                      {doc.extracted_text.split(/\n{2,}/).map((block, idx) => {
+                        const headingMatch = /^===\s*(.+?)\s*===\s*\n([\s\S]*)$/.exec(block);
+                        if (headingMatch) {
+                          return (
+                            <div key={idx} className="text-report-section">
+                              <div className="text-report-section-heading">{headingMatch[1]}</div>
+                              <div className="text-report-body">{headingMatch[2].trim()}</div>
+                            </div>
+                          );
+                        }
+                        return (
+                          <div key={idx} className={idx === 0 ? "text-report-header-block" : "text-report-body"}>
+                            {block}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="empty-state" style={{ padding: 40 }}>
+                      This text report has no content yet.
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="empty-state" style={{ padding: 40 }}>

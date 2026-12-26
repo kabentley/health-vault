@@ -49,10 +49,12 @@ export const AiAnalystPage: React.FC<AiAnalystPageProps> = ({ onOpenDocument }) 
   const [yearScope, setYearScope] = useState("");
   const [catScope, setCatScope] = useState("");
   const [phiMasking, setPhiMasking] = useState(true);
-  const [phiStrict, setPhiStrict] = useState(false);
+  const [phiStrict, setPhiStrict] = useState(true);
   const [activeProvider, setActiveProvider] = useState<AiProvider | null>(null);
   const [activeModel, setActiveModel] = useState("");
   const [sending, setSending] = useState(false);
+  const [pendingQuestion, setPendingQuestion] = useState<string | null>(null);
+  const [elapsedSec, setElapsedSec] = useState(0);
   const [error, setError] = useState<string | null>(null);
   const [previewData, setPreviewData] = useState<MaskPreviewResult | null>(null);
   const [showPreview, setShowPreview] = useState(false);
@@ -101,6 +103,18 @@ export const AiAnalystPage: React.FC<AiAnalystPageProps> = ({ onOpenDocument }) 
       .catch((err) => setError(err instanceof Error ? err.message : String(err)));
   }, [activeSessionId]);
 
+  useEffect(() => {
+    if (!sending) {
+      setElapsedSec(0);
+      return;
+    }
+    const started = Date.now();
+    const timer = setInterval(() => {
+      setElapsedSec(Math.floor((Date.now() - started) / 1000));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [sending]);
+
   const buildScope = () => {
     const years = yearScope
       .split(",")
@@ -134,7 +148,10 @@ export const AiAnalystPage: React.FC<AiAnalystPageProps> = ({ onOpenDocument }) 
     const text = (promptOverride ?? question).trim();
     if (!text || sending) return;
     setSending(true);
+    setPendingQuestion(text);
+    if (!promptOverride) setQuestion("");
     setError(null);
+    setTimeout(() => endRef.current?.scrollIntoView({ behavior: "smooth" }), 30);
     try {
       const res = await askAi({
         sessionId: activeSessionId,
@@ -144,13 +161,15 @@ export const AiAnalystPage: React.FC<AiAnalystPageProps> = ({ onOpenDocument }) 
         piiStrictMode: phiStrict,
       });
       setActiveSessionId(res.sessionId);
+      setPendingQuestion(null);
       setMessages((prev) => [...prev, res.userMessage, res.assistantMessage]);
-      setQuestion("");
       await loadSessions();
       setTimeout(() => endRef.current?.scrollIntoView({ behavior: "smooth" }), 50);
     } catch (err) {
+      if (!promptOverride) setQuestion(text);
       setError(err instanceof Error ? err.message : String(err));
     } finally {
+      setPendingQuestion(null);
       setSending(false);
     }
   };
@@ -299,7 +318,7 @@ export const AiAnalystPage: React.FC<AiAnalystPageProps> = ({ onOpenDocument }) 
         </div>
 
         <div className="ai-messages">
-          {messages.length === 0 ? (
+          {messages.length === 0 && !sending ? (
             <div className="ai-empty">
               <div className="badge badge-teal" style={{ marginBottom: 10 }}>
                 <ShieldCheck size={12} style={{ marginRight: 4 }} />
@@ -310,8 +329,9 @@ export const AiAnalystPage: React.FC<AiAnalystPageProps> = ({ onOpenDocument }) 
               </h2>
               <p style={{ margin: "0 0 18px", fontSize: 13, color: "#475569" }}>
                 Labs, vitals, medications, clinical events, and document excerpts are retrieved
-                locally from <code>health.db</code>, scrubbed of SSNs, MRNs, member IDs, and DOBs,
-                then answered with clickable document &amp; page citations.
+                locally from your encrypted vault, scrubbed of patient names, DOBs, SSNs, MRNs,
+                member IDs, and contact details (Strict mode), then answered with clickable
+                document &amp; page citations.
               </p>
               <div className="ai-starter-list">
                 {STARTER_PROMPTS.map((prompt) => (
@@ -363,11 +383,36 @@ export const AiAnalystPage: React.FC<AiAnalystPageProps> = ({ onOpenDocument }) 
                   </div>
                 </div>
               ))}
+              {sending && pendingQuestion ? (
+                <div className="ai-msg-row user">
+                  <div className="ai-bubble-user">
+                    <div style={{ whiteSpace: "pre-wrap" }}>{pendingQuestion}</div>
+                  </div>
+                </div>
+              ) : null}
               {sending ? (
                 <div className="ai-msg-row assistant">
-                  <div className="ai-bubble-assistant" style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
-                    <Loader2 size={14} className="spin" color="#0f766e" />
-                    Masking PHI &amp; querying HealthVault AI Analyst...
+                  <div className="ai-bubble-assistant" style={{ minWidth: 280 }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, fontSize: 13 }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                        <Loader2 size={15} className="spin" color="#0f766e" />
+                        <span>
+                          {phiMasking
+                            ? phiStrict
+                              ? "Scrubbing PHI (Strict) & querying "
+                              : "Masking PHI & querying "
+                            : "Querying "}
+                          <strong>{activeProvider || "AI"}</strong>
+                          {activeModel ? ` (${activeModel})` : ""}…
+                        </span>
+                      </div>
+                      <span className="mono" style={{ fontSize: 11, color: "#64748b", flexShrink: 0 }}>
+                        {elapsedSec}s
+                      </span>
+                    </div>
+                    <div className="ai-progress-track" style={{ marginTop: 8 }}>
+                      <div className="ai-progress-indeterminate" />
+                    </div>
                   </div>
                 </div>
               ) : null}
@@ -402,8 +447,8 @@ export const AiAnalystPage: React.FC<AiAnalystPageProps> = ({ onOpenDocument }) 
             disabled={sending || !question.trim()}
             onClick={() => void handleSend()}
           >
-            <Send size={14} />
-            Ask
+            {sending ? <Loader2 size={14} className="spin" /> : <Send size={14} />}
+            {sending ? "Thinking..." : "Ask"}
           </button>
         </div>
       </div>

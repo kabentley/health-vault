@@ -3,6 +3,8 @@ import type {
   AiAskResponse,
   AiSettingsPatch,
   AiSettingsPublic,
+  ArchiveManifest,
+  ArchiveManifestResponse,
   BackupEntry,
   BiomarkerSummary,
   ChatMessage,
@@ -13,10 +15,15 @@ import type {
   DocumentListItem,
   DocumentMetadataPatch,
   LabRow,
+  LooseFilesAudit,
   MaskPreviewResult,
   OllamaModelInfo,
   OverviewResponse,
   TimelineResponse,
+  VaultIntegrityResult,
+  VaultLockStatus,
+  VaultMigrationResult,
+  VaultPathCheck,
   VaultStatusResponse,
   VitalMetricMeta,
   VitalsSeriesResponse,
@@ -171,6 +178,13 @@ export async function listOllamaModels(baseUrl?: string): Promise<OllamaModelInf
   return res.models ?? [];
 }
 
+export async function listOpenAiModels(): Promise<Array<{ id: string; created: number }>> {
+  const res = await fetchJson<{ models: Array<{ id: string; created: number }> }>(
+    "/api/ai/openai-models"
+  );
+  return res.models ?? [];
+}
+
 export async function testAiConnection(): Promise<{ ok: boolean; message: string }> {
   const res = await fetch("/api/ai/test", { method: "POST" });
   if (!res.ok) {
@@ -255,6 +269,37 @@ export async function extractDocumentWithAi(
   return (await res.json()) as DocumentAiExtractResult;
 }
 
+export function getArchiveManifest(docId: number): Promise<ArchiveManifestResponse> {
+  return fetchJson(`/api/documents/${docId}/archive/manifest`);
+}
+
+export async function extractDocumentArchive(
+  docId: number,
+  force = false
+): Promise<ArchiveManifest> {
+  const res = await fetch(`/api/documents/${docId}/archive/extract`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ force }),
+  });
+  if (!res.ok) {
+    const body = await res.text();
+    let msg = body;
+    try {
+      const parsed = JSON.parse(body) as { error?: string };
+      if (parsed.error) msg = parsed.error;
+    } catch {
+      // keep raw text
+    }
+    throw new Error(msg || `HTTP ${res.status}`);
+  }
+  return (await res.json()) as ArchiveManifest;
+}
+
+export function archiveFileUrl(docId: number, relPath: string): string {
+  return `/api/documents/${docId}/archive/file?path=${encodeURIComponent(relPath)}`;
+}
+
 export function getTimeline(category = "", q = "", limit = 350): Promise<TimelineResponse> {
   const params = new URLSearchParams({ limit: String(limit) });
   if (category) params.set("category", category);
@@ -293,6 +338,14 @@ export interface ImportFileResult {
   status: "imported" | "duplicate" | "error";
   savedPath?: string;
   sha256?: string;
+  docId?: number;
+  needsVisionOcr?: boolean;
+  title?: string;
+  category?: string;
+  docType?: string;
+  provider?: string | null;
+  facility?: string | null;
+  docDate?: string | null;
   existingDocId?: number;
   existingFilename?: string;
   error?: string;
@@ -302,20 +355,22 @@ export interface ImportBatchResult {
   imported: ImportFileResult[];
   duplicates: ImportFileResult[];
   errors: ImportFileResult[];
+  healthImports?: import("./types").AppleHealthImportResult[];
 }
 
 export async function importPdfFile(
   file: File,
-  target: "manual" | "quest" = "manual"
+  target: "manual" | "quest" = "manual",
+  encryptedMode = false
 ): Promise<ImportFileResult> {
-  const res = await fetch(
-    `/api/import/pdf?filename=${encodeURIComponent(file.name)}&target=${target}`,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/pdf" },
-      body: file,
-    }
-  );
+  const endpoint = encryptedMode
+    ? `/api/import/vault?filename=${encodeURIComponent(file.name)}`
+    : `/api/import/pdf?filename=${encodeURIComponent(file.name)}&target=${target}`;
+  const res = await fetch(endpoint, {
+    method: "POST",
+    headers: { "Content-Type": file.type || "application/octet-stream" },
+    body: file,
+  });
   const text = await res.text();
   let data: Partial<ImportFileResult> | null = null;
   try {
@@ -337,8 +392,126 @@ export async function importPdfFile(
     status: data?.status || "imported",
     savedPath: data?.savedPath,
     sha256: data?.sha256,
+    docId: data?.docId,
+    needsVisionOcr: data?.needsVisionOcr,
+    title: data?.title,
+    category: data?.category,
+    docType: data?.docType,
+    provider: data?.provider,
+    facility: data?.facility,
+    docDate: data?.docDate,
     existingDocId: data?.existingDocId,
     existingFilename: data?.existingFilename,
     error: data?.error,
   };
+}
+
+async function postJson<T>(url: string, body: unknown = {}): Promise<T> {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const text = await res.text();
+  let parsed: { error?: string } | null = null;
+  try {
+    parsed = JSON.parse(text) as { error?: string };
+  } catch {
+    parsed = null;
+  }
+  if (!res.ok) {
+    throw new Error(parsed?.error || `HTTP ${res.status}: ${text}`);
+  }
+  return parsed as T;
+}
+
+export function getVaultLockStatus(): Promise<VaultLockStatus> {
+  return fetchJson("/api/vault/lock-status");
+}
+
+export function checkVaultPath(filePath: string): Promise<VaultPathCheck> {
+  return fetchJson(`/api/vault/check-path?path=${encodeURIComponent(filePath)}`);
+}
+
+export function openEncryptedVaultApi(params: {
+  dbPath: string;
+  passphrase: string;
+  forceUnlock?: boolean;
+  rememberPassphrase?: boolean;
+}): Promise<VaultLockStatus> {
+  return postJson("/api/vault/open", params);
+}
+
+export function openVaultWithSavedApi(params: {
+  dbPath: string;
+  forceUnlock?: boolean;
+}): Promise<VaultLockStatus> {
+  return postJson("/api/vault/open-saved", params);
+}
+
+export function openPlaintextVaultApi(dbPath: string): Promise<VaultLockStatus> {
+  return postJson("/api/vault/open-plaintext", { dbPath });
+}
+
+export function createEncryptedVaultApi(params: {
+  dbPath: string;
+  passphrase: string;
+  rememberPassphrase?: boolean;
+}): Promise<VaultLockStatus> {
+  return postJson("/api/vault/create", params);
+}
+
+export function migrateVaultApi(params: {
+  sourceDbPath: string;
+  targetDbPath: string;
+  passphrase: string;
+  rememberPassphrase?: boolean;
+}): Promise<VaultMigrationResult> {
+  return postJson("/api/vault/migrate", params);
+}
+
+export function lockVaultApi(): Promise<{ ok: boolean } & VaultLockStatus> {
+  return postJson("/api/vault/lock", {});
+}
+
+export function forgetSavedPassphraseApi(dbPath: string): Promise<VaultLockStatus> {
+  return postJson("/api/vault/forget-passphrase", { dbPath });
+}
+
+export function rekeyVaultApi(params: {
+  currentPassphrase: string;
+  newPassphrase: string;
+  rememberPassphrase?: boolean;
+}): Promise<{ ok: boolean } & VaultLockStatus> {
+  return postJson("/api/vault/rekey", params);
+}
+
+export function compactVaultApi(): Promise<{
+  ok: boolean;
+  sizeBeforeBytes: number;
+  sizeAfterBytes: number;
+}> {
+  return postJson("/api/vault/compact", {});
+}
+
+export function verifyVaultIntegrityApi(): Promise<VaultIntegrityResult> {
+  return postJson("/api/vault/verify", {});
+}
+
+export function getLooseFilesAudit(): Promise<LooseFilesAudit> {
+  return fetchJson("/api/vault/loose-files-audit");
+}
+
+export async function saveBackupSettingsApi(
+  secondaryBackupDir: string | null
+): Promise<{ ok: boolean; secondaryBackupDir: string | null }> {
+  const res = await fetch("/api/vault/backup-settings", {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ secondaryBackupDir }),
+  });
+  if (!res.ok) {
+    throw new Error(`HTTP ${res.status}: ${await res.text()}`);
+  }
+  return (await res.json()) as { ok: boolean; secondaryBackupDir: string | null };
 }

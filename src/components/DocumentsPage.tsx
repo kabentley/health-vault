@@ -1,7 +1,8 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
-import { ScanText, Upload } from "lucide-react";
+import { ScanText, Search, Upload, X } from "lucide-react";
 import { getDocuments } from "../api";
 import type { DocumentListItem } from "../types";
+import { parseHighlightParts } from "../utils/fuzzySearch";
 import {
   DEFAULT_LIST_WIDTH,
   DOCS_LIST_WIDTH_STORAGE_KEY,
@@ -15,12 +16,14 @@ const CATEGORIES = ["all", "clinical", "admin", "prep", "imaging"];
 
 interface Props {
   initialQuery: string;
+  onClearInitialQuery?: () => void;
   selectedDocId: number | null;
   onSelectDocId: (id: number | null) => void;
   targetPage?: number | null;
   targetPageToken?: number;
   onImportClick?: () => void;
   importing?: boolean;
+  isEncryptedVault?: boolean;
   ocrRunning?: boolean;
   onOcrAllNeeded?: () => void;
   onOcrSingleDoc?: (doc: { id: number; title: string; fileExt: string }) => void;
@@ -31,12 +34,14 @@ interface Props {
 
 export const DocumentsPage: React.FC<Props> = ({
   initialQuery,
+  onClearInitialQuery,
   selectedDocId,
   onSelectDocId,
   targetPage,
   targetPageToken,
   onImportClick,
   importing = false,
+  isEncryptedVault = false,
   ocrRunning = false,
   onOcrAllNeeded,
   onOcrSingleDoc,
@@ -54,10 +59,27 @@ export const DocumentsPage: React.FC<Props> = ({
   const [localRefresh, setLocalRefresh] = useState(0);
 
   const splitRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const requestSeqRef = useRef(0);
   const [listWidth, setListWidth] = useState<number>(() =>
     readSavedWidth(DOCS_LIST_WIDTH_STORAGE_KEY, DEFAULT_LIST_WIDTH)
   );
   const draggingRef = useRef(false);
+
+  const clearSearch = useCallback(() => {
+    setQuery("");
+    onClearInitialQuery?.();
+    searchInputRef.current?.focus();
+  }, [onClearInitialQuery]);
+
+  const clearSearchAndFilters = useCallback(() => {
+    setQuery("");
+    setCategory("all");
+    setDocType("");
+    setNeedsOcrOnly(false);
+    onClearInitialQuery?.();
+    searchInputRef.current?.focus();
+  }, [onClearInitialQuery]);
 
   useEffect(() => {
     setQuery(initialQuery);
@@ -72,8 +94,10 @@ export const DocumentsPage: React.FC<Props> = ({
   }, [needsOcrFilterToken]);
 
   const loadDocs = useCallback(() => {
+    const seq = ++requestSeqRef.current;
     getDocuments(query, category, docType, 250, needsOcrOnly)
       .then((res) => {
+        if (seq !== requestSeqRef.current) return;
         setDocs(res.rows);
         setDocTypes(res.docTypes);
         setNeedsOcrCount(res.needsOcrCount ?? 0);
@@ -85,7 +109,7 @@ export const DocumentsPage: React.FC<Props> = ({
   }, [query, category, docType, needsOcrOnly]);
 
   useEffect(() => {
-    const timer = setTimeout(loadDocs, 150);
+    const timer = setTimeout(loadDocs, 80);
     return () => clearTimeout(timer);
   }, [loadDocs, refreshKey, localRefresh]);
 
@@ -138,13 +162,33 @@ export const DocumentsPage: React.FC<Props> = ({
     <div className="docs-page">
       <div className="card" style={{ marginBottom: 12, padding: "12px 14px" }}>
         <div style={{ display: "flex", gap: 10, flexWrap: "wrap", alignItems: "center" }}>
-          <input
-            className="input"
-            style={{ flex: "1 1 260px" }}
-            placeholder="Full-text search across all documents (e.g., pylori, colonoscopy, Humana, MRI)..."
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-          />
+          <div className="search-input-wrap" style={{ flex: "1 1 260px" }}>
+            <Search size={14} className="search-input-icon" />
+            <input
+              ref={searchInputRef}
+              className="input search-input-field"
+              placeholder="Incremental fuzzy search across all documents (e.g., pylori, cholestrol, MRI)..."
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Escape" && query.length > 0) {
+                  e.preventDefault();
+                  clearSearch();
+                }
+              }}
+            />
+            {query.length > 0 ? (
+              <button
+                type="button"
+                className="search-clear-btn"
+                aria-label="Clear search"
+                title="Clear search (Esc)"
+                onClick={clearSearch}
+              >
+                <X size={14} />
+              </button>
+            ) : null}
+          </div>
           <select
             className="select"
             value={docType}
@@ -168,39 +212,54 @@ export const DocumentsPage: React.FC<Props> = ({
               OCR Needed ({needsOcrCount})
             </button>
           ) : null}
-          {onImportClick ? (
-            <button
-              className="btn"
-              onClick={onImportClick}
-              disabled={importing}
-              title="Select PDF files to import into HealthVault inbox/manual"
-            >
-              <Upload size={14} />
-              {importing ? "Working..." : "Import PDFs"}
-            </button>
-          ) : null}
         </div>
 
-        <div className="chip-row" style={{ marginTop: 10, marginBottom: 0 }}>
-          {CATEGORIES.map((c) => (
+        <div
+          className="chip-row"
+          style={{
+            marginTop: 10,
+            marginBottom: 0,
+            justifyContent: "space-between",
+            alignItems: "center",
+          }}
+        >
+          <div style={{ display: "flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+            {CATEGORIES.map((c) => (
+              <button
+                key={c}
+                className={`chip ${category === c && !needsOcrOnly ? "active" : ""}`}
+                onClick={() => {
+                  setNeedsOcrOnly(false);
+                  setCategory(c);
+                }}
+              >
+                {c === "all" ? "All Categories" : c}
+              </button>
+            ))}
             <button
-              key={c}
-              className={`chip ${category === c && !needsOcrOnly ? "active" : ""}`}
-              onClick={() => {
-                setNeedsOcrOnly(false);
-                setCategory(c);
-              }}
+              className={`chip ${needsOcrOnly ? "active" : ""}`}
+              onClick={() => setNeedsOcrOnly((v) => !v)}
+              title="Show only documents flagged for OCR"
             >
-              {c === "all" ? "All Categories" : c}
+              Needs OCR ({needsOcrCount})
             </button>
-          ))}
-          <button
-            className={`chip ${needsOcrOnly ? "active" : ""}`}
-            onClick={() => setNeedsOcrOnly((v) => !v)}
-            title="Show only documents flagged for OCR"
-          >
-            Needs OCR ({needsOcrCount})
-          </button>
+          </div>
+          {onImportClick ? (
+            <button
+              type="button"
+              className="docs-drop-hint"
+              onClick={onImportClick}
+              disabled={importing}
+              title={
+                isEncryptedVault
+                  ? "PDF, scans, images, DOCX, .7z imaging, or Apple Health ZIP/CSV — auto-classified, smart-named & OCR'd into encrypted vault"
+                  : "PDFs saved to inbox/manual, deduplicated & synced"
+              }
+            >
+              <Upload size={12} />
+              Tip: drag &amp; drop files anywhere to import
+            </button>
+          ) : null}
         </div>
       </div>
 
@@ -243,12 +302,34 @@ export const DocumentsPage: React.FC<Props> = ({
                 </div>
                 {query && d.match_snippet ? (
                   <div style={{ fontSize: 11, color: "#334155", marginTop: 2 }}>
-                    {d.match_snippet.slice(0, 120)}
+                    {parseHighlightParts(d.match_snippet).map((part, i) =>
+                      part.highlight ? (
+                        <mark key={i} className="search-highlight">
+                          {part.text}
+                        </mark>
+                      ) : (
+                        <React.Fragment key={i}>{part.text}</React.Fragment>
+                      )
+                    )}
                   </div>
                 ) : null}
               </button>
             ))}
-            {docs.length === 0 ? <div className="empty-state">No matching documents</div> : null}
+            {docs.length === 0 ? (
+              <div className="empty-state">
+                <div>No matching documents</div>
+                {query || category !== "all" || docType || needsOcrOnly ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ marginTop: 10 }}
+                    onClick={clearSearchAndFilters}
+                  >
+                    Clear search &amp; filters
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
           </div>
         </div>
 

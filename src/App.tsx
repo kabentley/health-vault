@@ -8,19 +8,27 @@ import {
   FlaskConical,
   HeartPulse,
   LayoutDashboard,
+  Lock,
   Loader2,
   RefreshCw,
   ScanText,
   Search,
   Settings,
+  ShieldCheck,
+  Sparkles,
   Square,
   Upload,
+  X,
 } from "lucide-react";
 import {
+  extractDocumentWithAi,
+  getAiSettings,
   getDocuments,
   getOverview,
   getSyncStatus,
+  getVaultLockStatus,
   importPdfFile,
+  lockVaultApi,
   triggerSync,
   type ImportBatchResult,
 } from "./api";
@@ -29,11 +37,12 @@ import { DoctorPrepPage } from "./components/DoctorPrepPage";
 import { DocumentInspector } from "./components/DocumentInspector";
 import { DocumentsPage } from "./components/DocumentsPage";
 import { LabsPage } from "./components/LabsPage";
+import { LockScreen } from "./components/LockScreen";
 import { OverviewPage } from "./components/OverviewPage";
 import { SettingsPage } from "./components/SettingsPage";
 import { TimelinePage } from "./components/TimelinePage";
 import { VitalsPage } from "./components/VitalsPage";
-import type { OverviewResponse, TabId } from "./types";
+import type { OverviewResponse, TabId, VaultLockStatus } from "./types";
 import {
   formatBatchOcrSummary,
   isOcrSupportedExt,
@@ -42,6 +51,12 @@ import {
   type BatchOcrProgress,
 } from "./utils/batchOcr";
 import { formatBytes } from "./utils/format";
+import {
+  readAutoAiExtractAfterImport,
+  readAutoOcrAfterSync,
+  saveAutoAiExtractAfterImport,
+  saveAutoOcrAfterSync,
+} from "./utils/preferences";
 
 const NAV_ITEMS: Array<{ id: TabId; label: string; Icon: React.ComponentType<{ size?: number }> }> = [
   { id: "overview", label: "Overview", Icon: LayoutDashboard },
@@ -79,7 +94,7 @@ const StandaloneViewerApp: React.FC<{ docId: number; initialPage?: number | null
   };
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100vh", overflow: "hidden" }}>
+    <div style={{ display: "flex", flexDirection: "column", height: "100%", overflow: "hidden" }}>
       {ocrProgress?.active ? (
         <div className="ocr-banner">
           <div className="ocr-banner-row">
@@ -132,10 +147,66 @@ export default function App() {
     );
   }
 
-  return <MainApp />;
+  return <LockGate />;
 }
 
-function MainApp() {
+function LockGate() {
+  const [lockStatus, setLockStatus] = useState<VaultLockStatus | null>(null);
+  const [bootError, setBootError] = useState<string | null>(null);
+
+  useEffect(() => {
+    void getVaultLockStatus()
+      .then(setLockStatus)
+      .catch((err) => setBootError(err instanceof Error ? err.message : String(err)));
+  }, []);
+
+  if (bootError) {
+    return (
+      <div style={{ padding: 32 }}>
+        <div className="error-banner">Failed to connect to HealthVault backend: {bootError}</div>
+      </div>
+    );
+  }
+
+  if (!lockStatus) {
+    return (
+      <div className="lock-backdrop">
+        <div style={{ color: "#e2e8f0", display: "flex", alignItems: "center", gap: 10 }}>
+          <Loader2 size={18} className="spin" />
+          <span>Starting HealthVault...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (lockStatus.locked) {
+    return (
+      <LockScreen
+        initialStatus={lockStatus}
+        onUnlocked={(next) => setLockStatus(next)}
+      />
+    );
+  }
+
+  return (
+    <MainApp
+      lockStatus={lockStatus}
+      onLocked={async () => {
+        const next = await lockVaultApi();
+        setLockStatus(next);
+      }}
+    />
+  );
+}
+
+function MainApp({
+  lockStatus,
+  onLocked,
+}: {
+  lockStatus: VaultLockStatus;
+  onLocked: () => Promise<void>;
+}) {
+  const isEncryptedVault = lockStatus.encrypted;
   const [tab, setTab] = useState<TabId>("overview");
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -158,11 +229,51 @@ function MainApp() {
   const [refreshKey, setRefreshKey] = useState(0);
   const [needsOcrFilterToken, setNeedsOcrFilterToken] = useState(0);
   const [batchOcrProgress, setBatchOcrProgress] = useState<BatchOcrProgress | null>(null);
+  const [aiExtractProgress, setAiExtractProgress] = useState<{
+    active: boolean;
+    cancelling: boolean;
+    processed: number;
+    total: number;
+    succeeded: number;
+    failed: number;
+    labsAdded: number;
+    eventsAdded: number;
+    medsAdded: number;
+    immsAdded: number;
+    redactions: number;
+    currentTitle: string;
+    modelLabel: string;
+    startedAt: number;
+  } | null>(null);
+  const [aiExtractElapsed, setAiExtractElapsed] = useState(0);
+  const [autoOcrAfterSync, setAutoOcrAfterSync] = useState<boolean>(() =>
+    readAutoOcrAfterSync(true)
+  );
+  const [autoAiExtractAfterImport, setAutoAiExtractAfterImport] = useState<boolean>(() =>
+    readAutoAiExtractAfterImport(true)
+  );
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
   const dragDepthRef = useRef(0);
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const batchOcrAbortRef = useRef<AbortController | null>(null);
+  const aiExtractCancelRef = useRef(false);
+  const autoOcrAfterSyncRef = useRef(autoOcrAfterSync);
+  const autoAiExtractAfterImportRef = useRef(autoAiExtractAfterImport);
+  const syncingRef = useRef(false);
+
+  const handleToggleAutoOcr = useCallback((enabled: boolean) => {
+    setAutoOcrAfterSync(enabled);
+    autoOcrAfterSyncRef.current = enabled;
+    saveAutoOcrAfterSync(enabled);
+  }, []);
+
+  const handleToggleAutoAiExtract = useCallback((enabled: boolean) => {
+    setAutoAiExtractAfterImport(enabled);
+    autoAiExtractAfterImportRef.current = enabled;
+    saveAutoAiExtractAfterImport(enabled);
+  }, []);
 
   const showNotice = useCallback(
     (msg: string, kind: "teal" | "flag" = "teal", durationMs = 5000) => {
@@ -195,6 +306,9 @@ function MainApp() {
 
   useEffect(() => {
     clearDragOverlay();
+    if (mainRef.current) {
+      mainRef.current.scrollTop = 0;
+    }
   }, [tab, clearDragOverlay]);
 
   const reloadOverview = useCallback(() => {
@@ -207,39 +321,17 @@ function MainApp() {
     reloadOverview();
   }, [refreshKey, reloadOverview]);
 
-  const handleSync = async (options?: { startingNotice?: string; doneNotice?: string }) => {
-    if (syncing) return;
-    setSyncing(true);
-    showNotice(options?.startingNotice || "Syncing new data...", "teal", 0);
-    try {
-      await triggerSync();
-      while (true) {
-        await new Promise((r) => setTimeout(r, 1200));
-        const st = await getSyncStatus();
-        if (!st.running) {
-          if (st.lastExitCode === 0) {
-            showNotice(options?.doneNotice || "Synced!", "teal", 6000);
-            setRefreshKey((k) => k + 1);
-          } else {
-            showNotice(`Sync failed (exit ${st.lastExitCode})`, "flag", 7000);
-          }
-          break;
-        }
-      }
-    } catch (err) {
-      showNotice(err instanceof Error ? err.message : "Sync failed", "flag", 7000);
-    } finally {
-      setSyncing(false);
-    }
-  };
-
   const startBatchOcr = useCallback(
-    async (docs: BatchOcrDocInput[], confirmMessage?: string) => {
+    async (
+      docs: BatchOcrDocInput[],
+      confirmMessage?: string,
+      options?: { skipSyncGuard?: boolean }
+    ) => {
       if (batchOcrAbortRef.current) {
         showNotice("Batch OCR is already running.", "flag", 4000);
         return;
       }
-      if (syncing) {
+      if (syncingRef.current && !options?.skipSyncGuard) {
         showNotice("Wait for sync to finish before running OCR.", "flag", 4000);
         return;
       }
@@ -292,8 +384,63 @@ function MainApp() {
         setRefreshKey((k) => k + 1);
       }
     },
-    [showNotice, syncing]
+    [showNotice]
   );
+
+  const runAutoOcrIfNeeded = useCallback(async () => {
+    if (batchOcrAbortRef.current) return;
+    try {
+      const res = await getDocuments("", "all", "", 1000, true);
+      const supported = res.rows
+        .filter((d) => isOcrSupportedExt(d.file_ext))
+        .map((d) => ({
+          id: d.id,
+          title: d.title || d.filename,
+          fileExt: d.file_ext,
+        }));
+      if (supported.length === 0) return;
+      await startBatchOcr(supported, undefined, { skipSyncGuard: true });
+    } catch (err) {
+      showNotice(
+        `Auto-OCR failed to load queue: ${err instanceof Error ? err.message : String(err)}`,
+        "flag",
+        6000
+      );
+    }
+  }, [showNotice, startBatchOcr]);
+
+  const handleSync = async (options?: { startingNotice?: string; doneNotice?: string }) => {
+    if (syncingRef.current) return;
+    syncingRef.current = true;
+    setSyncing(true);
+    showNotice(options?.startingNotice || "Syncing new data...", "teal", 0);
+    let syncSucceeded = false;
+    try {
+      await triggerSync();
+      while (true) {
+        await new Promise((r) => setTimeout(r, 1200));
+        const st = await getSyncStatus();
+        if (!st.running) {
+          if (st.lastExitCode === 0) {
+            syncSucceeded = true;
+            showNotice(options?.doneNotice || "Synced!", "teal", 6000);
+            setRefreshKey((k) => k + 1);
+          } else {
+            showNotice(`Sync failed (exit ${st.lastExitCode})`, "flag", 7000);
+          }
+          break;
+        }
+      }
+    } catch (err) {
+      showNotice(err instanceof Error ? err.message : "Sync failed", "flag", 7000);
+    } finally {
+      syncingRef.current = false;
+      setSyncing(false);
+    }
+    if (syncSucceeded && autoOcrAfterSyncRef.current) {
+      await runAutoOcrIfNeeded();
+    }
+  };
 
   const handleOcrAllNeeded = useCallback(async () => {
     if (batchOcrAbortRef.current) {
@@ -333,25 +480,224 @@ function MainApp() {
     setTab("documents");
   }, []);
 
+  useEffect(() => {
+    if (!aiExtractProgress?.active) {
+      setAiExtractElapsed(0);
+      return;
+    }
+    const started = aiExtractProgress.startedAt;
+    const timer = setInterval(() => {
+      setAiExtractElapsed(Math.floor((Date.now() - started) / 1000));
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [aiExtractProgress?.active, aiExtractProgress?.startedAt]);
+
+  const handleCancelAiExtract = useCallback(() => {
+    aiExtractCancelRef.current = true;
+    setAiExtractProgress((prev) => (prev ? { ...prev, cancelling: true } : prev));
+  }, []);
+
+  const runAutoAiExtractOnDocs = useCallback(
+    async (docs: Array<{ id: number; title: string }>) => {
+      if (docs.length === 0) return;
+      let modelLabel = "AI";
+      try {
+        const settings = await getAiSettings();
+        const hasKey =
+          settings.provider === "ollama" ||
+          (settings.provider === "openai" && settings.hasOpenaiKey) ||
+          (settings.provider === "gemini" && settings.hasGeminiKey) ||
+          (settings.provider === "anthropic" && settings.hasAnthropicKey);
+        if (!hasKey) return;
+        const model =
+          settings.provider === "ollama"
+            ? settings.ollamaModel
+            : settings.provider === "openai"
+            ? settings.openaiExtractModel || settings.openaiModel
+            : settings.provider === "anthropic"
+            ? settings.anthropicModel
+            : settings.geminiModel;
+        modelLabel = `${settings.provider} · ${model}`;
+      } catch {
+        return;
+      }
+
+      aiExtractCancelRef.current = false;
+      let succeeded = 0;
+      let failed = 0;
+      let labsAdded = 0;
+      let eventsAdded = 0;
+      let medsAdded = 0;
+      let immsAdded = 0;
+      let redactions = 0;
+      let lastError: string | null = null;
+      const startedAt = Date.now();
+
+      setAiExtractProgress({
+        active: true,
+        cancelling: false,
+        processed: 0,
+        total: docs.length,
+        succeeded: 0,
+        failed: 0,
+        labsAdded: 0,
+        eventsAdded: 0,
+        medsAdded: 0,
+        immsAdded: 0,
+        redactions: 0,
+        currentTitle: docs[0].title,
+        modelLabel,
+        startedAt,
+      });
+
+      try {
+        for (let i = 0; i < docs.length; i++) {
+          if (aiExtractCancelRef.current) break;
+          const doc = docs[i];
+          setAiExtractProgress((prev) =>
+            prev ? { ...prev, currentTitle: doc.title } : prev
+          );
+          try {
+            const res = await extractDocumentWithAi(doc.id);
+            succeeded += 1;
+            labsAdded += res.labsAdded;
+            eventsAdded += res.eventsAdded;
+            medsAdded += res.medsAdded;
+            immsAdded += res.immsAdded;
+            redactions += res.piiRedactionCount;
+          } catch (err) {
+            failed += 1;
+            lastError = err instanceof Error ? err.message : String(err);
+            break;
+          } finally {
+            setAiExtractProgress((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    processed: i + 1,
+                    succeeded,
+                    failed,
+                    labsAdded,
+                    eventsAdded,
+                    medsAdded,
+                    immsAdded,
+                    redactions,
+                  }
+                : prev
+            );
+          }
+        }
+      } finally {
+        setAiExtractProgress(null);
+        aiExtractCancelRef.current = false;
+      }
+
+      if (failed > 0 && lastError) {
+        showNotice(`Auto AI Extract stopped: ${lastError}`, "flag", 7000);
+      } else if (succeeded > 0) {
+        const parts: string[] = [];
+        if (labsAdded > 0) parts.push(`+${labsAdded} labs`);
+        if (eventsAdded > 0) parts.push(`+${eventsAdded} events`);
+        if (medsAdded > 0) parts.push(`+${medsAdded} meds`);
+        if (immsAdded > 0) parts.push(`+${immsAdded} vaccines`);
+        const details = parts.length > 0 ? `: ${parts.join(", ")}` : "";
+        const maskNote = redactions > 0 ? ` (${redactions} PHI masked)` : "";
+        showNotice(
+          `AI Extracted ${succeeded} doc${succeeded === 1 ? "" : "s"}${details}${maskNote}`,
+          "teal",
+          7000
+        );
+      }
+      reloadOverview();
+      setRefreshKey((k) => k + 1);
+    },
+    [reloadOverview, showNotice]
+  );
+
+  const formatHealthImportSummary = (
+    items: NonNullable<ImportBatchResult["healthImports"]>
+  ): string => {
+    const msgs: string[] = [];
+    for (const res of items) {
+      if (res.skippedDuplicate) {
+        msgs.push(`${res.filename}: already imported (skipped)`);
+        continue;
+      }
+      const parts: string[] = [];
+      if (res.rawVitalsAdded) parts.push(`${res.rawVitalsAdded} vitals`);
+      if (res.workoutsAdded) parts.push(`${res.workoutsAdded} workouts`);
+      if (res.ecgsAdded) parts.push(`${res.ecgsAdded} ECGs`);
+      if (res.fhirRowsAdded) parts.push(`${res.fhirRowsAdded} clinical records`);
+      if (res.documentsAdded) parts.push(`${res.documentsAdded} reports added`);
+      if (res.eventsUpdated) parts.push(`${res.eventsUpdated} timeline events linked`);
+      msgs.push(
+        parts.length > 0 ? `${res.filename}: ${parts.join(", ")}` : `${res.filename}: no new rows`
+      );
+    }
+    return msgs.join(" · ");
+  };
+
   const finalizeImport = async (summary: ImportBatchResult) => {
     const impCount = summary.imported.length;
     const dupCount = summary.duplicates.length;
     const errCount = summary.errors.length;
+    const healthImports = summary.healthImports ?? [];
+
+    if (healthImports.length > 0) {
+      reloadOverview();
+      setRefreshKey((k) => k + 1);
+    }
 
     if (impCount > 0) {
-      const parts = [`Imported ${impCount} PDF${impCount === 1 ? "" : "s"}`];
+      const first = summary.imported[0];
+      const parts = [
+        impCount === 1 && first.title
+          ? `Imported "${first.title}"${first.docType ? ` (${first.docType})` : ""}`
+          : `Imported ${impCount} file${impCount === 1 ? "" : "s"}`,
+      ];
       if (dupCount > 0) parts.push(`skipped ${dupCount} duplicate${dupCount === 1 ? "" : "s"}`);
       if (errCount > 0) parts.push(`${errCount} failed`);
+      if (healthImports.length > 0) parts.push(formatHealthImportSummary(healthImports));
       const label = parts.join(", ");
       setTab("documents");
-      setSelectedDocId(null);
-      await handleSync({
-        startingNotice: `${label} — syncing...`,
-        doneNotice: `${label} & synced!`,
-      });
+      setSelectedDocId(first.docId ?? null);
+      if (isEncryptedVault) {
+        showNotice(`${label} (encrypted inside vault)!`, "teal", 6000);
+        reloadOverview();
+        setRefreshKey((k) => k + 1);
+        if (autoOcrAfterSyncRef.current) {
+          await runAutoOcrIfNeeded();
+        }
+        if (autoAiExtractAfterImportRef.current) {
+          const extractDocs = summary.imported
+            .filter(
+              (item) =>
+                typeof item.docId === "number" && !item.filename.toLowerCase().endsWith(".7z")
+            )
+            .map((item) => ({
+              id: item.docId as number,
+              title: item.title || item.filename,
+            }));
+          await runAutoAiExtractOnDocs(extractDocs);
+        }
+        reloadOverview();
+        setRefreshKey((k) => k + 1);
+      } else {
+        await handleSync({
+          startingNotice: `${label} — syncing...`,
+          doneNotice: `${label} & synced!`,
+        });
+      }
+    } else if (healthImports.length > 0) {
+      const suffix = errCount > 0 ? ` · ${errCount} failed` : "";
+      showNotice(
+        `Health data imported — ${formatHealthImportSummary(healthImports)}${suffix}`,
+        errCount > 0 ? "flag" : "teal",
+        7000
+      );
     } else if (dupCount > 0) {
       const parts = [
-        `Skipped ${dupCount} duplicate PDF${dupCount === 1 ? "" : "s"} already in vault`,
+        `Skipped ${dupCount} duplicate file${dupCount === 1 ? "" : "s"} already in vault`,
       ];
       if (errCount > 0) parts.push(`${errCount} failed`);
       showNotice(parts.join(", "), "teal", 6000);
@@ -390,32 +736,82 @@ function MainApp() {
       return;
     }
 
-    const summary: ImportBatchResult = { imported: [], duplicates: [], errors: [] };
-    const pdfFiles: File[] = [];
+    const summary: ImportBatchResult = {
+      imported: [],
+      duplicates: [],
+      errors: [],
+      healthImports: [],
+    };
+    const validFiles: File[] = [];
+    const healthDataPaths: Array<{ name: string; path: string }> = [];
+    const canDropHealthData = Boolean(
+      isEncryptedVault &&
+        window.healthVault?.getPathForFile &&
+        window.healthVault?.importAppleHealthPath
+    );
+
     for (const f of files) {
-      const isPdf = f.name.toLowerCase().endsWith(".pdf") || f.type === "application/pdf";
-      if (!isPdf) {
+      const lower = f.name.toLowerCase();
+      if (canDropHealthData && /\.(zip|csv)$/i.test(lower)) {
+        const fp = window.healthVault?.getPathForFile?.(f) || "";
+        if (fp) {
+          healthDataPaths.push({ name: f.name, path: fp });
+          continue;
+        }
+      }
+      const allowed = isEncryptedVault
+        ? /\.(pdf|docx|txt|md|7z|png|jpe?g|webp|tiff?|bmp)$/i.test(lower)
+        : lower.endsWith(".pdf") || f.type === "application/pdf";
+      if (!allowed) {
         summary.errors.push({
           filename: f.name,
           status: "error",
-          error: "Only PDF files are supported",
+          error: isEncryptedVault
+            ? "Unsupported file type (allowed: PDF, DOCX, TXT, MD, 7z, PNG, JPG, WebP, TIF, BMP, or Apple Health ZIP/CSV)"
+            : "Only PDF files are supported",
         });
       } else {
-        pdfFiles.push(f);
+        validFiles.push(f);
       }
     }
 
-    if (pdfFiles.length > 0) {
+    if (healthDataPaths.length > 0 && window.healthVault?.importAppleHealthPath) {
       setImporting(true);
       try {
-        for (let i = 0; i < pdfFiles.length; i++) {
-          const file = pdfFiles[i];
+        for (let i = 0; i < healthDataPaths.length; i++) {
+          const item = healthDataPaths[i];
           showNotice(
-            `Importing ${i + 1}/${pdfFiles.length} PDF${pdfFiles.length === 1 ? "" : "s"}...`,
+            `Importing health data ${i + 1}/${healthDataPaths.length}: ${item.name}...`,
             "teal",
             0
           );
-          const res = await importPdfFile(file, "manual");
+          try {
+            const res = await window.healthVault.importAppleHealthPath(item.path);
+            summary.healthImports!.push(res);
+          } catch (err) {
+            summary.errors.push({
+              filename: item.name,
+              status: "error",
+              error: err instanceof Error ? err.message : String(err),
+            });
+          }
+        }
+      } finally {
+        if (validFiles.length === 0) setImporting(false);
+      }
+    }
+
+    if (validFiles.length > 0) {
+      setImporting(true);
+      try {
+        for (let i = 0; i < validFiles.length; i++) {
+          const file = validFiles[i];
+          showNotice(
+            `Importing ${i + 1}/${validFiles.length} file${validFiles.length === 1 ? "" : "s"}...`,
+            "teal",
+            0
+          );
+          const res = await importPdfFile(file, "manual", isEncryptedVault);
           if (res.status === "imported") {
             summary.imported.push(res);
           } else if (res.status === "duplicate") {
@@ -430,6 +826,135 @@ function MainApp() {
     }
 
     await finalizeImport(summary);
+  };
+
+  const handleDroppedItems = async ({
+    paths,
+    fallbackFiles,
+  }: {
+    paths: string[];
+    fallbackFiles: File[];
+  }) => {
+    if (paths.length === 0 && fallbackFiles.length === 0) {
+      showNotice(
+        "Could not read dropped file(s). Try dropping from Windows Explorer or click Import Files.",
+        "flag",
+        6000
+      );
+      return;
+    }
+    if (importing || syncing) {
+      showNotice("Please wait for the current import or sync to finish.", "flag", 4000);
+      return;
+    }
+
+    const summary: ImportBatchResult = {
+      imported: [],
+      duplicates: [],
+      errors: [],
+      healthImports: [],
+    };
+
+    setImporting(true);
+    try {
+      if (paths.length > 0 && window.healthVault?.importPaths) {
+        showNotice(
+          `Importing ${paths.length} dropped item${paths.length === 1 ? "" : "s"}...`,
+          "teal",
+          0
+        );
+        const res = await window.healthVault.importPaths(paths);
+        summary.imported.push(...(res.imported ?? []));
+        summary.duplicates.push(...(res.duplicates ?? []));
+        summary.errors.push(...(res.errors ?? []));
+        if (res.healthImports) summary.healthImports!.push(...res.healthImports);
+      }
+
+      if (fallbackFiles.length > 0) {
+        for (let i = 0; i < fallbackFiles.length; i++) {
+          const file = fallbackFiles[i];
+          const lower = file.name.toLowerCase();
+          const allowed = isEncryptedVault
+            ? /\.(pdf|docx|txt|md|7z|png|jpe?g|webp|tiff?|bmp)$/i.test(lower)
+            : lower.endsWith(".pdf") || file.type === "application/pdf";
+          if (!allowed) {
+            summary.errors.push({
+              filename: file.name,
+              status: "error",
+              error: isEncryptedVault
+                ? "Unsupported file type (allowed: PDF, DOCX, TXT, MD, 7z, PNG, JPG, WebP, TIF, BMP, or Apple Health ZIP/CSV)"
+                : "Only PDF files are supported",
+            });
+            continue;
+          }
+          showNotice(
+            `Importing ${i + 1}/${fallbackFiles.length} dropped file${fallbackFiles.length === 1 ? "" : "s"}...`,
+            "teal",
+            0
+          );
+          const res = await importPdfFile(file, "manual", isEncryptedVault);
+          if (res.status === "imported") {
+            summary.imported.push(res);
+          } else if (res.status === "duplicate") {
+            summary.duplicates.push(res);
+          } else {
+            summary.errors.push(res);
+          }
+        }
+      }
+    } catch (err) {
+      summary.errors.push({
+        filename: "drop",
+        status: "error",
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setImporting(false);
+    }
+
+    await finalizeImport(summary);
+  };
+
+  const handleDropEventRef = useRef<(e: DragEvent) => void>(() => {});
+  handleDropEventRef.current = (e: DragEvent) => {
+    const dt = e.dataTransfer;
+    if (!dt) return;
+    const rawFiles: File[] = [];
+    if (dt.files && dt.files.length > 0) {
+      for (let i = 0; i < dt.files.length; i++) {
+        rawFiles.push(dt.files[i]);
+      }
+    } else if (dt.items && dt.items.length > 0) {
+      for (let i = 0; i < dt.items.length; i++) {
+        const item = dt.items[i];
+        if (item.kind === "file") {
+          const f = item.getAsFile();
+          if (f) rawFiles.push(f);
+        }
+      }
+    }
+
+    const paths: string[] = [];
+    const fallbackFiles: File[] = [];
+    const useNativePaths = Boolean(window.healthVault?.importPaths && window.healthVault?.getPathForFile);
+
+    for (const f of rawFiles) {
+      if (useNativePaths) {
+        let resolved = "";
+        try {
+          resolved = window.healthVault?.getPathForFile?.(f) || "";
+        } catch {
+          resolved = "";
+        }
+        if (resolved) {
+          paths.push(resolved);
+          continue;
+        }
+      }
+      fallbackFiles.push(f);
+    }
+
+    void handleDroppedItems({ paths, fallbackFiles });
   };
 
   useEffect(() => {
@@ -448,7 +973,7 @@ function MainApp() {
     };
   });
 
-  // Hardened global drag-and-drop overlay (never stays stuck on cancel/blur/Escape)
+  // Hardened global drag-and-drop overlay (stable listeners; never torn down mid-drop)
   useEffect(() => {
     const hasFiles = (e: DragEvent) =>
       Boolean(e.dataTransfer && Array.from(e.dataTransfer.types).includes("Files"));
@@ -479,10 +1004,9 @@ function MainApp() {
     const onDrop = (e: DragEvent) => {
       if (!hasFiles(e)) return;
       e.preventDefault();
+      e.stopPropagation();
       clearDragOverlay();
-      if (e.dataTransfer?.files && e.dataTransfer.files.length > 0) {
-        void handleImportFiles(e.dataTransfer.files);
-      }
+      handleDropEventRef.current(e);
     };
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") clearDragOverlay();
@@ -492,7 +1016,6 @@ function MainApp() {
     window.addEventListener("dragover", onDragOver);
     window.addEventListener("dragleave", onDragLeave);
     window.addEventListener("drop", onDrop);
-    window.addEventListener("drop", clearDragOverlay, true);
     window.addEventListener("dragend", clearDragOverlay);
     window.addEventListener("blur", clearDragOverlay);
     window.addEventListener("pointerdown", clearDragOverlay);
@@ -503,14 +1026,13 @@ function MainApp() {
       window.removeEventListener("dragover", onDragOver);
       window.removeEventListener("dragleave", onDragLeave);
       window.removeEventListener("drop", onDrop);
-      window.removeEventListener("drop", clearDragOverlay, true);
       window.removeEventListener("dragend", clearDragOverlay);
       window.removeEventListener("blur", clearDragOverlay);
       window.removeEventListener("pointerdown", clearDragOverlay);
       window.removeEventListener("keydown", onKeyDown);
       document.removeEventListener("visibilitychange", clearDragOverlay);
     };
-  });
+  }, [clearDragOverlay]);
 
   const handleGlobalSearch = (e: React.FormEvent) => {
     e.preventDefault();
@@ -532,7 +1054,7 @@ function MainApp() {
   const pageTitle = NAV_ITEMS.find((n) => n.id === tab)?.label ?? "Overview";
 
   return (
-    <div className={`app-shell ${tab === "documents" || tab === "ai" ? "app-shell-fixed" : ""}`}>
+    <div className="app-shell">
       <aside className="sidebar">
         <div className="brand">
           <div className="brand-icon">
@@ -572,6 +1094,21 @@ function MainApp() {
               </span>
             </div>
             <div className="sidebar-stat-row">
+              <span>Security</span>
+              <span
+                className="mono"
+                style={{
+                  color: isEncryptedVault ? "#34d399" : "#fbbf24",
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 3,
+                }}
+              >
+                {isEncryptedVault ? <ShieldCheck size={11} /> : null}
+                {isEncryptedVault ? "AES-256" : "PLAIN"}
+              </span>
+            </div>
+            <div className="sidebar-stat-row">
               <span>Mode</span>
               <span className="mono" style={{ color: "#34d399", textTransform: "uppercase" }}>
                 {overview?.journalMode ?? "RO"}
@@ -584,6 +1121,23 @@ function MainApp() {
           >
             {overview ? overview.dbPath.split(/[\\/]/).pop() : "Connecting..."}
           </div>
+          <button
+            type="button"
+            className="btn btn-sm"
+            style={{
+              width: "100%",
+              justifyContent: "center",
+              marginTop: 8,
+              background: "rgba(255,255,255,0.08)",
+              borderColor: "rgba(255,255,255,0.14)",
+              color: "#e2e8f0",
+            }}
+            onClick={() => void onLocked()}
+            title="Close vault and return to Lock Screen"
+          >
+            <Lock size={12} />
+            {isEncryptedVault ? "Lock Vault" : "Switch / Encrypt"}
+          </button>
         </div>
       </aside>
 
@@ -599,7 +1153,11 @@ function MainApp() {
             <input
               ref={fileInputRef}
               type="file"
-              accept=".pdf,application/pdf"
+              accept={
+                isEncryptedVault
+                  ? ".pdf,.docx,.txt,.md,.7z,.png,.jpg,.jpeg,.webp,.tif,.tiff,.bmp"
+                  : ".pdf,application/pdf"
+              }
               multiple
               style={{ display: "none" }}
               onChange={(e) => {
@@ -613,28 +1171,57 @@ function MainApp() {
               className="btn btn-primary"
               onClick={() => void handleImportButtonClick()}
               disabled={importing || syncing}
-              title="Import medical PDFs into HealthVault inbox/manual and sync (Ctrl+I)"
+              title={
+                isEncryptedVault
+                  ? "Import PDFs, DOCX, images, or .7z archives directly into the encrypted vault (Ctrl+I)"
+                  : "Import medical PDFs into HealthVault inbox/manual and sync (Ctrl+I)"
+              }
             >
               <Upload size={14} />
-              {importing ? "Importing..." : "Import PDFs"}
+              {importing
+                ? "Importing..."
+                : isEncryptedVault
+                ? "Import Files"
+                : "Import PDFs"}
             </button>
-            <button
-              className="btn"
-              onClick={() => void handleSync()}
-              disabled={syncing || importing}
-              title="Run sync_all.ps1 to import new Dropbox, Apple Health, or Quest files (Ctrl+Shift+S)"
-            >
-              <RefreshCw size={14} className={syncing ? "spin" : ""} />
-              {syncing ? "Syncing..." : "Sync Data"}
-            </button>
-            <form className="topbar-search" onSubmit={handleGlobalSearch}>
-              <Search size={15} color="#64748b" />
-              <input
-                placeholder="Search medical PDFs & press Enter..."
-                value={quickSearch}
-                onChange={(e) => setQuickSearch(e.target.value)}
-              />
-            </form>
+            {!isEncryptedVault ? (
+              <button
+                className="btn"
+                onClick={() => void handleSync()}
+                disabled={syncing || importing}
+                title="Run sync_all.ps1 to import new Dropbox, Apple Health, or Quest files (Ctrl+Shift+S)"
+              >
+                <RefreshCw size={14} className={syncing ? "spin" : ""} />
+                {syncing ? "Syncing..." : "Sync Data"}
+              </button>
+            ) : null}
+            {tab !== "documents" ? (
+              <form className="topbar-search" onSubmit={handleGlobalSearch}>
+                <Search size={15} color="#64748b" />
+                <input
+                  placeholder="Search medical PDFs & press Enter..."
+                  value={quickSearch}
+                  onChange={(e) => setQuickSearch(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape" && quickSearch.length > 0) {
+                      e.preventDefault();
+                      setQuickSearch("");
+                    }
+                  }}
+                />
+                {quickSearch.length > 0 ? (
+                  <button
+                    type="button"
+                    className="search-clear-btn search-clear-inline"
+                    aria-label="Clear search"
+                    title="Clear search (Esc)"
+                    onClick={() => setQuickSearch("")}
+                  >
+                    <X size={14} />
+                  </button>
+                ) : null}
+              </form>
+            ) : null}
           </div>
         </header>
 
@@ -690,8 +1277,59 @@ function MainApp() {
           </div>
         ) : null}
 
+        {aiExtractProgress?.active ? (
+          <div className="ai-progress-banner">
+            <div className="ocr-banner-row">
+              <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
+                <Loader2 size={14} className="spin" />
+                <span style={{ display: "inline-flex", alignItems: "center", gap: 5, fontWeight: 700, whiteSpace: "nowrap" }}>
+                  <Sparkles size={14} />
+                  AI Extract: {aiExtractProgress.processed}/{aiExtractProgress.total} ·{" "}
+                  {aiExtractProgress.modelLabel} · {aiExtractElapsed}s
+                </span>
+                <span className="ocr-banner-title" style={{ color: "#115e59" }}>
+                  {aiExtractProgress.currentTitle} — Masking PHI &amp; extracting labs/events/summary…
+                </span>
+              </div>
+              <div style={{ display: "flex", alignItems: "center", gap: 10, flexShrink: 0 }}>
+                <span className="mono" style={{ fontSize: 11, color: "#115e59" }}>
+                  {aiExtractProgress.succeeded > 0 ? `+${aiExtractProgress.labsAdded} labs · +${aiExtractProgress.eventsAdded} events` : "Working…"}
+                </span>
+                <button
+                  className="btn btn-sm"
+                  onClick={handleCancelAiExtract}
+                  disabled={aiExtractProgress.cancelling}
+                >
+                  <Square size={10} />
+                  {aiExtractProgress.cancelling ? "Stopping..." : "Stop"}
+                </button>
+              </div>
+            </div>
+            <div className="ai-progress-track">
+              {aiExtractProgress.processed === 0 ? (
+                <div className="ai-progress-indeterminate" />
+              ) : (
+                <div
+                  className="ai-progress-fill"
+                  style={{
+                    width: `${
+                      aiExtractProgress.total > 0
+                        ? Math.min(
+                            100,
+                            Math.round((aiExtractProgress.processed / aiExtractProgress.total) * 100)
+                          )
+                        : 0
+                    }%`,
+                  }}
+                />
+              )}
+            </div>
+          </div>
+        ) : null}
+
         <main
-          className={`page-content ${tab === "documents" || tab === "ai" ? "page-content-docs" : ""}`}
+          ref={mainRef}
+          className={`page-content ${tab === "documents" || tab === "ai" || tab === "timeline" ? "page-content-docs" : ""}`}
         >
           {error ? <div className="error-banner">Failed to load HealthVault API: {error}</div> : null}
 
@@ -738,6 +1376,7 @@ function MainApp() {
           {tab === "documents" ? (
             <DocumentsPage
               initialQuery={docQuery}
+              onClearInitialQuery={() => setDocQuery("")}
               selectedDocId={selectedDocId}
               onSelectDocId={(id) => {
                 setSelectedDocId(id);
@@ -751,6 +1390,7 @@ function MainApp() {
               targetPageToken={targetPageNav?.token}
               onImportClick={() => void handleImportButtonClick()}
               importing={importing || syncing}
+              isEncryptedVault={isEncryptedVault}
               ocrRunning={Boolean(batchOcrProgress?.active)}
               onOcrAllNeeded={() => void handleOcrAllNeeded()}
               onOcrSingleDoc={(d) => void startBatchOcr([d])}
@@ -762,7 +1402,10 @@ function MainApp() {
 
           {tab === "timeline" ? (
             <TimelinePage
-              key={refreshKey}
+              refreshKey={refreshKey}
+              ocrRunning={Boolean(batchOcrProgress?.active)}
+              onOcrSingleDoc={(d) => void startBatchOcr([d])}
+              onVaultChanged={() => reloadOverview()}
               onOpenDoc={(id) => {
                 setSelectedDocId(id);
                 setTab("documents");
@@ -792,6 +1435,13 @@ function MainApp() {
             <SettingsPage
               syncing={syncing}
               ocrRunning={Boolean(batchOcrProgress?.active)}
+              autoOcrAfterSync={autoOcrAfterSync}
+              autoAiExtractAfterImport={autoAiExtractAfterImport}
+              isEncryptedVault={isEncryptedVault}
+              secondaryBackupDir={lockStatus.secondaryBackupDir}
+              onLockVault={() => void onLocked()}
+              onToggleAutoOcr={handleToggleAutoOcr}
+              onToggleAutoAiExtract={handleToggleAutoAiExtract}
               onSyncNow={() => void handleSync()}
               onOcrAllNeeded={() => void handleOcrAllNeeded()}
               onViewNeedsOcr={handleViewNeedsOcr}
@@ -806,11 +1456,23 @@ function MainApp() {
           <div className="drop-overlay-card">
             <Upload size={36} color="#0f766e" />
             <div style={{ fontSize: 18, fontWeight: 700 }}>
-              Drop PDFs to import into HealthVault
+              {isEncryptedVault
+                ? "Drop files to import into Encrypted HealthVault"
+                : "Drop PDFs to import into HealthVault"}
             </div>
             <div style={{ fontSize: 13, color: "#475569" }}>
-              Files are saved to <code>inbox/manual</code>, deduplicated by SHA-256, and synced
-              automatically.
+              {isEncryptedVault ? (
+                <>
+                  PDFs, scans, images, DOCX, .7z imaging, or Apple Health ZIP/CSV — encrypted
+                  directly into your vault, auto-classified, smart-named, and OCR&apos;d
+                  automatically.
+                </>
+              ) : (
+                <>
+                  Files are saved to <code>inbox/manual</code>, deduplicated by SHA-256, and synced
+                  automatically.
+                </>
+              )}
             </div>
           </div>
         </div>
